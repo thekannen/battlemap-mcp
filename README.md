@@ -123,6 +123,12 @@ See [Troubleshooting](https://knownframe.com/battlemap-mcp/docs/troubleshooting/
 
 For contributors: [Bridge protocol](docs/PROTOCOL.md), [Developer installation](docs/developer-installation.md), [Building releases](docs/releases.md), [Contributing](CONTRIBUTING.md), [Changelog](CHANGELOG.md).
 
+## Glama listing
+
+battlemap-mcp is listed on [Glama](https://glama.ai/mcp/servers/thekannen/battlemap-mcp), where you can browse its tools and its quality score before installing.
+
+[![thekannen/battlemap-mcp MCP server](https://glama.ai/mcp/servers/thekannen/battlemap-mcp/badges/score.svg)](https://glama.ai/mcp/servers/thekannen/battlemap-mcp)
+
 ## Affiliation and legal
 
 `battlemap-mcp` is an independent, unofficial project and is **not** sponsored, operated, or endorsed by Megasploot or Tailwind Games, LLC. It does not include or redistribute Dungeondraft software, maps, or art assets. See [Legal and attribution](https://knownframe.com/battlemap-mcp/docs/legal/).
