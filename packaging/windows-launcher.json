@@ -3,6 +3,6 @@
   "generation": 2,
   "pyinstaller": "6.16.0",
   "build_timestamp": 1790000000,
-  "sha256": null,
-  "url": null
+  "sha256": "0123778790d710aabd156da51fa934290bad8c2466d17a00f70f68e1f1095e53",
+  "url": "https://github.com/thekannen/battlemap-mcp/releases/download/windows-launcher-2/battlemap-mcp.exe"
 }
