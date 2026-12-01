@@ -1,5 +1,3 @@
-"""Runtime behavior and validation."""
-
 from __future__ import annotations
 
 import os
@@ -33,7 +31,7 @@ time.sleep(60)
 def _alive(pid: int) -> bool:
     if sys.platform.startswith("win"):
         out = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, timeout=60
         ).stdout
         return str(pid) in out
     try:
@@ -41,11 +39,13 @@ def _alive(pid: int) -> bool:
     except OSError:
         return False
     # A zombie still answers kill(0); ask ps whether it is really running.
-    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=60
+    )
     return state.stdout.strip() not in ("", "Z")
 
 
-def _spawn(env: dict[str, str]) -> tuple[subprocess.Popen, int]:
+def _spawn(env: dict[str, str], read_line) -> tuple[subprocess.Popen, int]:
     middle = subprocess.Popen(
         [
             getattr(sys, "_base_executable", sys.executable),
@@ -56,17 +56,21 @@ def _spawn(env: dict[str, str]) -> tuple[subprocess.Popen, int]:
         text=True,
         env=env,
     )
-    companion = int(middle.stdout.readline())
+    try:
+        companion = int(read_line(middle.stdout))
+    except BaseException:
+        middle.kill()
+        raise
     return middle, companion
 
 
-def test_the_companion_exits_when_its_client_is_killed():
-    middle, companion = _spawn(dict(os.environ))
+def test_the_companion_exits_when_its_client_is_killed(read_line):
+    middle, companion = _spawn(dict(os.environ), read_line)
     try:
         time.sleep(0.5)
         assert _alive(companion)
         middle.kill()
-        middle.wait()
+        middle.wait(timeout=10)
         deadline = time.monotonic() + 10
         while _alive(companion) and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -88,17 +92,35 @@ def test_a_console_script_launcher_is_recognised_without_its_exe():
     assert lifecycle._image_key(os.path.join(scripts, "python.exe")) in found
 
 
+def test_uv_and_uvx_are_launchers_between_the_client_and_the_companion():
+    # uvx starts uv, which starts the tool's console script: client -> uvx.exe
+    # -> uv.exe -> Scripts\battlemap-mcp.exe -> Scripts\python.exe -> python.
+    # Measured on Windows 11: watching uv.exe kept a busy companion alive 20 s
+    # after its client was killed, since uv waits for the companion.
+    launchers = lifecycle.launcher_images(
+        executable=os.path.join("cache", "Scripts", "python.exe"),
+        argv0=os.path.join("cache", "Scripts", "battlemap-mcp.exe"),
+        base=os.path.join("Python312", "python.exe"),
+    )
+    bin_dir = os.path.join("Users", "me", ".local", "bin")
+    for name in ("uv.exe", "uvx.exe", "UVX.EXE"):
+        assert lifecycle.is_launcher(os.path.join(bin_dir, name), launchers)
+    assert lifecycle.is_launcher(os.path.join("cache", "Scripts", "python.exe"), launchers)
+    for client in ("claude.exe", "Codex.exe", "uvicorn.exe", "python.exe"):
+        assert not lifecycle.is_launcher(os.path.join("Apps", client), launchers)
+
+
 def test_a_frozen_companion_has_no_launcher():
     exe = os.path.join("Apps", "battlemap-mcp.exe")
     assert lifecycle.launcher_images(executable=exe, argv0=exe, base=exe) == set()
 
 
-def test_the_watchdog_can_be_turned_off():
+def test_the_watchdog_can_be_turned_off(read_line):
     env = dict(os.environ, BATTLEMAP_MCP_PARENT_WATCHDOG="0")
-    middle, companion = _spawn(env)
+    middle, companion = _spawn(env, read_line)
     try:
         middle.kill()
-        middle.wait()
+        middle.wait(timeout=10)
         time.sleep(1.0)
         assert _alive(companion), "turned off, yet the companion still exited"
     finally:

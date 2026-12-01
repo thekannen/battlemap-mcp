@@ -35,7 +35,11 @@ def collect(
     assets = [
         source / "linux-x64" / f"battlemap-mcp-mod-{version}.zip",
         source / "linux-x64" / f"battlemap_mcp-{version}-py3-none-any.whl",
+        source / "linux-x64" / f"battlemap_mcp-{version}.tar.gz",
     ]
+    # The .deb is the Linux companion packaged for apt.
+    if "linux-x64" in platforms:
+        assets.append(source / "linux-x64" / f"battlemap-mcp_{version}_amd64.deb")
     for platform in platforms:
         ext = "zip" if platform.startswith("windows") else "tar.gz"
         assets.append(

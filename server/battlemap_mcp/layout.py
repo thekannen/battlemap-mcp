@@ -19,7 +19,9 @@ import math
 import random
 from dataclasses import dataclass
 
-from .placement import Box, Segment
+from . import geometry
+from .geometry import Segment, point_in_polygon, rotate
+from .placement import Box
 
 FACINGS: dict[str, tuple[float, float]] = {
     "down": (0.0, 1.0),
@@ -119,18 +121,13 @@ def rotation_to_face(facing: str, direction: tuple[float, float]) -> float:
     return 180.0 if degrees == -180.0 else degrees
 
 
-def _rotate(dx: float, dy: float, degrees: float) -> tuple[float, float]:
-    theta = math.radians(degrees)
-    return dx * math.cos(theta) - dy * math.sin(theta), dx * math.sin(theta) + dy * math.cos(theta)
-
-
 def placement(art: Art, drawn_x: float, drawn_y: float, rotation: float) -> dict:
     """place_objects arguments that put the art's DRAWN centre at (drawn_x, drawn_y).
 
     Dungeondraft positions an object by its canvas centre, which the drawn
     centre is offset from; that offset turns with the object.
     """
-    ox, oy = _rotate(*art.offset, rotation)
+    ox, oy = rotate(*art.offset, rotation)
     return {
         "asset": art.asset,
         "x": round(drawn_x - ox, 2),
@@ -138,18 +135,6 @@ def placement(art: Art, drawn_x: float, drawn_y: float, rotation: float) -> dict
         "rotation": round(rotation, 2),
         "scale": art.scale,
     }
-
-
-def drawn_box(art: Art, entry: dict) -> Box:
-    """Where a planned entry's drawn area lands: the inverse of `placement`."""
-    ox, oy = _rotate(*art.offset, entry["rotation"])
-    return Box(
-        cx=entry["x"] + ox,
-        cy=entry["y"] + oy,
-        half_w=art.width / 2.0,
-        half_h=art.height / 2.0,
-        rotation_deg=entry["rotation"],
-    )
 
 
 def sequence(arts: list[Art], count: int) -> list[Art]:
@@ -186,18 +171,9 @@ def _project(segment: Segment, x: float, y: float) -> tuple[float, float]:
 
 def wall_segments(walls: list[dict]) -> list[tuple[Segment, int]]:
     """Each wall's segments with their index along the wall, the loop's closing one included."""
-    out: list[tuple[Segment, int]] = []
-    for wall in walls:
-        points = wall.get("points") or []
-        wall_id = int(wall.get("id", -1))
-        pairs = list(zip(points, points[1:], strict=False))
-        if wall.get("loop") and len(points) > 2:
-            pairs.append((points[-1], points[0]))
-        for index, ((x0, y0), (x1, y1)) in enumerate(pairs):
-            segment = Segment(float(x0), float(y0), float(x1), float(y1), wall_id)
-            if _length(segment) > 0:
-                out.append((segment, index))
-    return out
+    return [
+        (segment, index) for segment, index in geometry.wall_segments(walls) if _length(segment) > 0
+    ]
 
 
 def choose_wall(
@@ -252,14 +228,6 @@ def choose_wall(
     return WallChoice(chosen[1], chosen[2], chosen[0], others)
 
 
-def _inside(x: float, y: float, points: list) -> bool:
-    inside = False
-    for (x0, y0), (x1, y1) in zip(points, points[1:] + points[:1], strict=False):
-        if (y0 > y) != (y1 > y) and x < x0 + (y - y0) * (x1 - x0) / (y1 - y0):
-            inside = not inside
-    return inside
-
-
 def inward_normal(
     segment: Segment, wall: dict, toward: list[float] | None, probe: float
 ) -> tuple[float, float]:
@@ -279,7 +247,7 @@ def inward_normal(
     points = wall.get("points") or []
     if wall.get("loop") and len(points) > 2:
         mx, my = (segment.x0 + segment.x1) / 2.0, (segment.y0 + segment.y1) / 2.0
-        if _inside(mx + left[0] * probe, my + left[1] * probe, points):
+        if point_in_polygon(mx + left[0] * probe, my + left[1] * probe, points):
             return left
         return -left[0], -left[1]
     raise LayoutError(
@@ -309,8 +277,8 @@ def free_intervals(
 
     The span `along` covers, clipped to the segment, less `margin` plus the
     crossing wall's half thickness at each corner, and less every portal on
-    this wall widened by `margin`. Returns the stretches and the portals kept
-    clear.
+    this wall's line, whichever wall it is mounted on, widened by `margin`.
+    Returns the stretches and the portals kept clear.
     """
     length = _length(segment)
     s_a, _ = _project(segment, *map(float, along[0]))
@@ -326,8 +294,10 @@ def free_intervals(
             continue
         s, across = _project(segment, float(position[0]), float(position[1]))
         half = portal_half_width(portal)
-        on_this_wall = portal.get("wall_id") in (None, segment.wall_id)
-        if not on_this_wall or abs(across) > half_thickness + margin:
+        # Any portal on this line, whichever wall owns it: on a double wall the
+        # door may be mounted on the other one, and it is still a doorway.
+        # A door on a crossing wall lies off the line and is skipped.
+        if abs(across) > half_thickness + margin:
             continue
         if s + half < 0 or s - half > length:
             continue
@@ -486,8 +456,8 @@ def plan_around(
         if jitter:
             local_x += rng.uniform(-CHAIR_SHIFT_JITTER, CHAIR_SHIFT_JITTER)
             local_y += rng.uniform(-CHAIR_SHIFT_JITTER, CHAIR_SHIFT_JITTER)
-        wx, wy = _rotate(local_x, local_y, table.rotation_deg)
-        world_inward = _rotate(*inward, table.rotation_deg)
+        wx, wy = rotate(local_x, local_y, table.rotation_deg)
+        world_inward = rotate(*inward, table.rotation_deg)
         rotation = rotation_to_face(facing, world_inward)
         if jitter:
             rotation += rng.uniform(-CHAIR_ROTATION_JITTER, CHAIR_ROTATION_JITTER)
@@ -541,7 +511,7 @@ def _overlaps(one: Box, two: Box) -> bool:
     corners_one, corners_two = one.corners(), two.corners()
     for box in (one, two):
         for degrees in (box.rotation_deg, box.rotation_deg + 90.0):
-            ax, ay = math.cos(math.radians(degrees)), math.sin(math.radians(degrees))
+            ax, ay = rotate(1.0, 0.0, degrees)
             p1 = [x * ax + y * ay for x, y in corners_one]
             p2 = [x * ax + y * ay for x, y in corners_two]
             if max(p1) <= min(p2) or max(p2) <= min(p1):
@@ -591,7 +561,7 @@ def plan_on_surface(
             if any(_overlaps(candidate, other) for other in boxes):
                 continue
             boxes.append(candidate)
-            wx, wy = _rotate(local_x, local_y, surface.rotation_deg)
+            wx, wy = rotate(local_x, local_y, surface.rotation_deg)
             rotation = surface.rotation_deg + local_turn
             entries.append(placement(art, surface.cx + wx, surface.cy + wy, rotation))
             break

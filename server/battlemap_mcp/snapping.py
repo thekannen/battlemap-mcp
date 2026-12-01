@@ -32,12 +32,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+from .geometry import WOXELS_PER_TILE
+
 # The mod's GEOMETRY enum, in declaration order.
 GEOMETRIES = ("square", "hex_v", "hex_h", "isometric")
 
 # Vanilla Dungeondraft snaps to the tile (256 woxels) or the half tile (128).
-TILE = 256.0
-HALF_TILE = 128.0
+TILE = float(WOXELS_PER_TILE)
+HALF_TILE = TILE / 2
 
 
 @dataclass(frozen=True)

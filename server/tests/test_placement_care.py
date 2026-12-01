@@ -92,7 +92,6 @@ SOUTH_WALL = [
 
 
 def test_a_torch_beside_a_door_is_on_its_wall():
-    """Runtime behavior and validation."""
     torches = [
         obj(3, 4224, 3584, size=[84, 84], asset="res://textures/objects/wall_torch_01.png"),
         obj(4, 4736, 3584, size=[84, 84], asset="res://textures/objects/wall_torch_01.png"),

@@ -57,6 +57,13 @@ def update_check(env_var: str) -> bool:
     return setting if isinstance(setting, bool) else True
 
 
+def update_check_source(env_var: str) -> str:
+    """Who decided `update_check`: "environment", "panel" or "default"."""
+    if _env(env_var) is not None:
+        return "environment"
+    return "panel" if "update_check" in load() else "default"
+
+
 def capture_retention(env_var: str, default: int = 20) -> int:
     """How many generated captures to keep: the env var if set, else the panel."""
     value = _env(env_var)
@@ -83,9 +90,7 @@ def sources(update_env: str, retention_env: str) -> dict:
     return {
         "update_check": {
             "value": update_check(update_env),
-            "source": "environment"
-            if _env(update_env) is not None
-            else ("panel" if "update_check" in panel else "default"),
+            "source": update_check_source(update_env),
         },
         "capture_retention": {
             "value": capture_retention(retention_env),

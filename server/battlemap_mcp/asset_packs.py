@@ -9,12 +9,18 @@ map someone else made.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import re
+import shutil
 import stat
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
+
+from . import mapfile
 
 # Fields a manifest entry carries. Read off maps Dungeondraft itself wrote:
 # every entry has the first four, and packs that ship colour overrides add the
@@ -69,8 +75,48 @@ def merge_manifest(existing: list[dict], adding: list[dict]) -> list[dict]:
     return merged
 
 
+def publish_new_file(temporary: Path, destination: Path) -> None:
+    """Give a finished temporary file the new name `destination`.
+
+    Raises FileExistsError, and changes nothing, if that name is taken, even
+    by a file that appeared a moment ago: `os.rename` (Windows) and a hard
+    link (POSIX) both fail on an existing name, where `os.replace` would not.
+    Where the filesystem has no hard links (exFAT, some network shares) the
+    link raises some other OSError (EPERM, ENOTSUP, EXDEV); then the
+    destination is created O_CREAT | O_EXCL (refusing an existing name or a
+    planted symlink, as the link would), copied into, and given the
+    temporary's permission bits. A copy that fails is removed, so a failure
+    leaves no partial file under the final name.
+
+    The caller still removes `temporary`: only a rename consumes it.
+    """
+    if sys.platform == "win32":
+        os.rename(temporary, destination)
+        return
+    try:
+        os.link(temporary, destination, follow_symlinks=False)
+        return
+    except FileExistsError:
+        raise
+    except OSError:
+        pass
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(destination, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle, temporary.open("rb") as data:
+            # A filesystem without permission bits may refuse this.
+            with contextlib.suppress(OSError):
+                os.fchmod(handle.fileno(), stat.S_IMODE(temporary.stat().st_mode))
+            shutil.copyfileobj(data, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+
+
 def _publish_new_file(destination: Path, payload: bytes, *, like: Path) -> None:
-    """Create `destination` holding `payload`, atomically, never replacing a file.
+    """Create `destination` holding `payload`, never replacing a file.
 
     Save directories can be shared, so anyone who can write there can plant
     names in advance. A predictable temporary ("<name>.preparing") written with
@@ -80,11 +126,9 @@ def _publish_new_file(destination: Path, payload: bytes, *, like: Path) -> None:
     existing entry, symlinks included — and written through that descriptor,
     never reopened by path.
 
-    Publishing must not clobber either. `os.replace` overwrites, so a
-    destination that appeared after the caller checked would be destroyed. A
-    hard link fails if the name exists (POSIX); `os.rename` fails likewise on
-    Windows. The copy takes the source map's permission bits, so a map shared
-    with other users stays readable by them.
+    `publish_new_file` then gives it the final name without clobbering. The
+    copy takes the source map's permission bits, so a map shared with other
+    users stays readable by them.
     """
     fd, temporary = tempfile.mkstemp(
         dir=destination.parent, prefix=f".{destination.name}.", suffix=".preparing"
@@ -97,10 +141,7 @@ def _publish_new_file(destination: Path, payload: bytes, *, like: Path) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         try:
-            if os.name == "nt":
-                os.rename(temporary, destination)
-            else:
-                os.link(temporary, destination, follow_symlinks=False)
+            publish_new_file(Path(temporary), destination)
         except FileExistsError as exc:
             raise ValueError(f"{destination.name} already exists; refusing to replace it") from exc
     finally:
@@ -108,6 +149,75 @@ def _publish_new_file(destination: Path, payload: bytes, *, like: Path) -> None:
         # removes the extra name; after a successful rename it is already gone.
         if os.path.lexists(temporary):
             os.unlink(temporary)
+
+
+_DECODER = json.JSONDecoder()
+# A string or a bracket: enough to find where an object or array ends
+# without decoding it, which would build the whole `world` a second time.
+_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[{}\[\]]')
+
+
+def _skip(text: str, at: int) -> int:
+    """The first index at or after `at` that is not JSON whitespace."""
+    while at < len(text) and text[at] in " \t\n\r":
+        at += 1
+    return at
+
+
+def _value_end(text: str, at: int) -> int:
+    """Where the JSON value starting at `at` ends."""
+    if text[at] not in "{[":
+        return _DECODER.raw_decode(text, at)[1]
+    depth = 0
+    for token in _TOKEN.finditer(text, at):
+        mark = token.group()
+        if mark in "{[":
+            depth += 1
+        elif mark in "}]":
+            depth -= 1
+            if depth == 0:
+                return token.end()
+    raise ValueError("unterminated JSON value")
+
+
+def _members(text: str, start: int) -> list[tuple[str, int, int]]:
+    """(key, value start, value end) of each member of the object at `start`.
+
+    Only called on text json.loads has already accepted, so the layout is
+    known to be valid JSON.
+    """
+    members: list[tuple[str, int, int]] = []
+    at = _skip(text, start + 1)
+    while text[at] != "}":
+        key, at = _DECODER.raw_decode(text, at)
+        at = _skip(text, at) + 1  # past ':'
+        at = _skip(text, at)
+        end = _value_end(text, at)
+        members.append((key, at, end))
+        at = _skip(text, end)
+        if text[at] == ",":
+            at = _skip(text, at + 1)
+    return members
+
+
+def _with_manifest(text: str, manifest: list[dict]) -> str:
+    """`text` with only the header's asset_manifest value replaced.
+
+    Re-serialising the whole map changed bytes the caller never asked to
+    change: line endings, number spellings, and every non-ASCII character,
+    an emoji becoming a surrogate-pair escape Godot 3.4 does not recombine.
+    The last of duplicate keys is edited, as json.loads reads the last.
+    """
+    top = _skip(text, 0)
+    header = [m for m in _members(text, top) if m[0] == "header"][-1]
+    found = [m for m in _members(text, header[1]) if m[0] == "asset_manifest"]
+    value = json.dumps(manifest, ensure_ascii=False)
+    if found:
+        _key, start, end = found[-1]
+        return text[:start] + value + text[end:]
+    opening = header[1] + 1
+    separator = "" if text[_skip(text, opening)] == "}" else ", "
+    return text[:opening] + f'"asset_manifest": {value}{separator}' + text[opening:]
 
 
 def prepare_map_file(source: Path, destination: Path, manifest: list[dict]) -> dict[str, Any]:
@@ -121,15 +231,16 @@ def prepare_map_file(source: Path, destination: Path, manifest: list[dict]) -> d
             f"refusing to write the prepared map onto its own source ({source.name}); "
             "this prepares a COPY — choose a different filename"
         )
-    data = json.loads(source.read_text(encoding="utf-8"))
-    header = data.get("header")
+    # Bytes, not read_text: universal newlines would turn CRLF into LF.
+    text = source.read_bytes().decode("utf-8")
+    data = mapfile.loads(text)
+    header = data.get("header") if isinstance(data, dict) else None
     if not isinstance(header, dict):
         raise ValueError(f"{source.name} has no header object; is it a Dungeondraft map?")
     existing = [e for e in (header.get("asset_manifest") or []) if isinstance(e, dict)]
     final = merge_manifest(existing, manifest)
-    header["asset_manifest"] = final
 
-    _publish_new_file(destination, json.dumps(data, indent=1).encode("utf-8"), like=source)
+    _publish_new_file(destination, _with_manifest(text, final).encode("utf-8"), like=source)
 
     kept = [str(e.get("id", "")) for e in existing]
     return {

@@ -277,7 +277,6 @@ def test_bounds_follow_scale_and_rotation():
 
 
 def test_opaque_bounds_cover_the_art_not_the_canvas():
-    """Runtime behavior and validation."""
     from battlemap_mcp.placement import add_bounds
 
     element = {

@@ -1,5 +1,3 @@
-"""Runtime behavior and validation."""
-
 import io
 import json
 import os
@@ -76,7 +74,7 @@ def test_a_stale_probe_no_longer_locks_out_initialize(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="select() cannot wait on a pipe on Windows")
-def test_a_waiting_client_gets_its_answer_before_sending_initialize(tmp_path):
+def test_a_waiting_client_gets_its_answer_before_sending_initialize(tmp_path, read_line):
     """A warm start: the client waits for the probe's answer, then falls back.
 
     The SDK points fd 1 at stderr once it is serving, so an answer written to
@@ -104,7 +102,56 @@ def test_a_waiting_client_gets_its_answer_before_sending_initialize(tmp_path):
         assert answer["id"] == "probe-1" and answer["error"]["code"] == handshake.METHOD_NOT_FOUND
         process.stdin.write(lines(INITIALIZE))
         process.stdin.flush()
-        assert "serverInfo" in json.loads(process.stdout.readline())["result"]
+        assert "serverInfo" in json.loads(read_line(process.stdout))["result"]
+    finally:
+        process.kill()
+        process.wait(timeout=10)
+
+
+def test_only_an_initialized_after_the_session_opens_confirms_the_start():
+    """And a line that is JSON but no message never stops the relay."""
+    initialized = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    sent = [initialized, INITIALIZE, [1], "x", 7, initialized]
+    forwarded, confirmed = [], []
+    handshake.relay(
+        io.BytesIO(lines(*sent)),
+        forwarded.append,
+        None,
+        lambda: confirmed.append(len(forwarded)),
+    )
+    assert len(forwarded) == len(sent)
+    assert confirmed == [len(sent)]  # on the last line, not the first
+
+
+CHILD = """
+import pathlib, sys
+from battlemap_mcp import handshake
+
+thread = handshake.install(lambda: pathlib.Path(sys.argv[1]).write_text("started"))
+for line in iter(sys.stdin.buffer.readline, b""):
+    sys.stdout.buffer.write(line)
+    sys.stdout.buffer.flush()
+thread.join(5)
+"""
+
+
+def test_install_hands_the_confirmation_hook_to_the_relay(tmp_path, read_line):
+    """Without it a staged update is never confirmed and is abandoned."""
+    marker = tmp_path / "started"
+    process = subprocess.Popen(
+        [sys.executable, "-c", CHILD, str(marker)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    try:
+        process.stdin.write(lines(INITIALIZE))
+        process.stdin.flush()
+        assert read_line(process.stdout)
+        assert not marker.exists()
+        process.stdin.write(lines({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        process.stdin.close()
+        assert process.wait(timeout=30) == 0
+        assert marker.read_text() == "started"
     finally:
         process.kill()
         process.wait(timeout=10)

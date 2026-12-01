@@ -49,7 +49,6 @@ def test_a_bridge_too_old_to_say_is_unknown_not_stale(monkeypatch):
 
 
 def test_ping_names_both_versions_when_they_agree(monkeypatch):
-    """Runtime behavior and validation."""
     reply = {"pong": True, "protocol": 25, "bridge_version": server.__version__}
     monkeypatch.setattr(server.bridge, "request", lambda cmd, **p: dict(reply))
     result = server.ping()

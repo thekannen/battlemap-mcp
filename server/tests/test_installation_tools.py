@@ -12,6 +12,8 @@ def test_install_tool_returns_a_write_free_preview_by_default(monkeypatch, tmp_p
 
     mods_dir = tmp_path / "mods"
     monkeypatch.setattr(server.installer, "default_state_dir", lambda: tmp_path / "state")
+    # A candidate may not exist yet; any other folder must.
+    monkeypatch.setattr(server.installer, "candidate_mods_dirs", lambda: [mods_dir])
 
     preview = server.install_dungeondraft_bridge(str(mods_dir))
 
@@ -54,7 +56,7 @@ def test_inspection_opt_in_reports_authenticated_location(monkeypatch, tmp_path)
     monkeypatch.setattr(
         server.installer,
         "live_bridge_identity",
-        lambda: server.installer.LiveIdentity(
+        lambda client=None: server.installer.LiveIdentity(
             "current",
             "Matches",
             bridge_root=str(tmp_path / "executing"),
@@ -75,6 +77,7 @@ def test_the_tool_replaces_an_installed_bridge_only_when_asked(monkeypatch, tmp_
     mods_dir = tmp_path / "mods"
     state = tmp_path / "state"
     monkeypatch.setattr(server.installer, "default_state_dir", lambda: state)
+    monkeypatch.setattr(server.installer, "candidate_mods_dirs", lambda: [mods_dir])
     first = server.install_dungeondraft_bridge(str(mods_dir), confirm=True)
     assert first["changed"] is True
     bridge = mods_dir / "battlemap-mcp-bridge"
@@ -131,7 +134,6 @@ def _fork_copy(mods_dir: Path, name: str) -> Path:
 
 
 def test_other_bridge_copies_are_previewed_then_moved_out_on_request(monkeypatch, tmp_path):
-    """Runtime behavior and validation."""
     from battlemap_mcp import server
 
     mods_dir = tmp_path / "mods"
@@ -209,7 +211,6 @@ def test_a_failed_install_puts_moved_copies_back(monkeypatch, tmp_path):
 
 
 def test_a_protected_bridge_copy_is_refused_before_anything_moves(monkeypatch, tmp_path):
-    """Runtime behavior and validation."""
     import pytest
 
     from battlemap_mcp import installer
@@ -237,7 +238,6 @@ def test_a_removable_folder_passes_the_probe_and_keeps_no_probe_file(tmp_path):
 
 
 def test_a_refused_probe_returns_at_once(monkeypatch, tmp_path):
-    """Runtime behavior and validation."""
     import os
 
     from battlemap_mcp import installer
@@ -284,7 +284,6 @@ def test_a_restore_rewrites_only_missing_or_changed_files(monkeypatch, tmp_path)
 
 
 def test_two_installs_in_one_second_get_separate_backups(tmp_path):
-    """Runtime behavior and validation."""
     from battlemap_mcp import installer
 
     mods_dir = tmp_path / "mods"

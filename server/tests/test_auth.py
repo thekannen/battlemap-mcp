@@ -1,6 +1,7 @@
 """The client must read the token file and fail loudly when it is absent."""
 
 import pathlib
+import socket
 import sys
 
 import pytest
@@ -164,52 +165,27 @@ def test_explicit_port_beats_the_published_one(tmp_path, monkeypatch):
     assert BridgeClient(port=9999).port == 9999
 
 
-def test_a_rejected_token_is_re_read_once(tmp_path, monkeypatch, fake_bridge):
-    """A stale cached token must not poison the client for the whole process.
+def test_a_signed_error_naming_the_token_is_never_re_sent(tmp_path, monkeypatch, fake_bridge):
+    """Once a command is on the wire it is never sent again.
 
-    The MCP server holds one client for the life of the process, so without
-    this a token file rewritten under it (fresh install, wiped user directory,
-    a future rotation) would fail every later call until a restart.
+    Under protocol 25 a real token mismatch fails the hello proof before any
+    command is sent (the handshake tests below). A signed command error that
+    merely contains \"bad or missing token\" (an asset path, a control name) came
+    from a bridge that authenticated and ran the command, so re-sending it
+    would run it twice.
     """
     token_file = tmp_path / "mcp_bridge_token"
-    token_file.write_text("stale" * 8, encoding="utf-8")
+    token_file.write_text("t", encoding="utf-8")
     monkeypatch.setenv("BATTLEMAP_MCP_TOKEN_FILE", str(token_file))
-
-    fake_bridge.token = "stale" * 8
-
-    def reject_then_accept(req):
-        if len(fake_bridge.received) == 1:
-            # The mod restarted and wrote a new token between the two attempts.
-            token_file.write_text("fresh" * 8, encoding="utf-8")
-            fake_bridge.token = "fresh" * 8
-            return {"ok": False, "error": "bad or missing token"}
-        return {"ok": True, "result": {"pong": True}}
-
-    fake_bridge.handler = reject_then_accept
+    fake_bridge.handler = lambda req: {
+        "ok": False,
+        "error": "no asset 'bad or missing token.png'",
+    }
     client = BridgeClient(port=fake_bridge.port)
 
-    assert client.request("ping") == {"pong": True}
-    assert len(fake_bridge.received) == 2, "the client did not retry after rejection"
-    # Protocol 24 sends a proof, not the token, so "did it re-read the file?" is
-    # answered by which secret the second proof was computed with.
-    second = fake_bridge.handshakes[1]
-    got = fake_bridge.envelopes[1]["auth"]
-    with_new = BridgeClient._message_proof(
-        "fresh" * 8,
-        "request",
-        second["client_nonce"],
-        second["server_nonce"],
-        fake_bridge.envelopes[1]["payload"],
-    )
-    with_old = BridgeClient._message_proof(
-        "stale" * 8,
-        "request",
-        second["client_nonce"],
-        second["server_nonce"],
-        fake_bridge.envelopes[1]["payload"],
-    )
-    assert got == with_new, "the client retried with the same stale token"
-    assert got != with_old
+    with pytest.raises(BridgeCommandError, match="bad or missing token"):
+        client.request("place_object", asset="bad or missing token.png")
+    assert len(fake_bridge.received) == 1, "the command was sent twice"
 
 
 def test_a_handshake_rejection_refreshes_a_changed_file_token_once(
@@ -303,7 +279,7 @@ def test_other_command_errors_are_not_retried(tmp_path, monkeypatch, fake_bridge
     assert len(fake_bridge.received) == 1
 
 
-def test_the_mcp_server_does_not_pin_the_port(monkeypatch):
+def test_the_mcp_server_does_not_pin_the_port(monkeypatch, load_fresh):
     """The server module must let the client discover the published port.
 
     Constructing it with an explicit port silently defeats port discovery:
@@ -311,23 +287,106 @@ def test_the_mcp_server_does_not_pin_the_port(monkeypatch):
     knocking on an orphaned listener that accepts connections and answers none
     — which reads as a hang, not a misconfiguration.
     """
-    import importlib
-
     from battlemap_mcp import server
 
     monkeypatch.delenv("DD_BRIDGE_PORT", raising=False)
-    importlib.reload(server)
-    assert server.PORT is None
-    assert server.bridge._explicit_port is None
+    assert load_fresh(server).bridge._explicit_port is None
 
 
-def test_an_explicit_port_env_var_still_wins(monkeypatch):
-    import importlib
-
+def test_an_explicit_port_env_var_still_wins(monkeypatch, load_fresh):
     from battlemap_mcp import server
 
     monkeypatch.setenv("DD_BRIDGE_PORT", "9001")
-    importlib.reload(server)
-    assert server.bridge._explicit_port == 9001
-    monkeypatch.delenv("DD_BRIDGE_PORT")
-    importlib.reload(server)
+    fresh = load_fresh(server)
+    # Resolved by bridge_client on first use, not pinned at import.
+    assert fresh.bridge._explicit_port is None
+    assert fresh.bridge.port == 9001
+
+
+# --- One resolver for host and port -------------------
+#
+# Precedence, highest first: an explicit BridgeClient(port=...) argument,
+# DD_BRIDGE_PORT, BATTLEMAP_MCP_PORT, the port file the mod publishes, 8787.
+# Host: an explicit argument, DD_BRIDGE_HOST, 127.0.0.1.
+
+
+@pytest.fixture
+def no_port_env(tmp_path, monkeypatch):
+    for name in ("DD_BRIDGE_PORT", "BATTLEMAP_MCP_PORT", "DD_BRIDGE_HOST"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(bridge_client, "_state_file", lambda name, **kw: tmp_path / name)
+    (tmp_path / "mcp_bridge_port").write_text("8791", encoding="utf-8")
+    return monkeypatch
+
+
+def test_a_bare_client_honours_dd_bridge_port(no_port_env):
+    """doctor --live built a bare client that ignored the server's variable."""
+    no_port_env.setenv("DD_BRIDGE_PORT", "8788")
+    assert BridgeClient().port == 8788
+
+
+def test_dd_bridge_port_wins_over_battlemap_mcp_port(no_port_env):
+    no_port_env.setenv("BATTLEMAP_MCP_PORT", "8790")
+    assert BridgeClient().port == 8790
+    no_port_env.setenv("DD_BRIDGE_PORT", "8788")
+    assert BridgeClient().port == 8788
+
+
+def test_an_environment_port_wins_over_the_published_file(no_port_env):
+    assert BridgeClient().port == 8791
+    no_port_env.setenv("BATTLEMAP_MCP_PORT", "8790")
+    assert BridgeClient().port == 8790
+
+
+@pytest.mark.parametrize("name", ["DD_BRIDGE_PORT", "BATTLEMAP_MCP_PORT"])
+@pytest.mark.parametrize("value", ["auto", "8788'", "0", "70000", "-1"])
+def test_a_bad_port_variable_is_named(no_port_env, name, value):
+    """A non-numeric value raised a bare ValueError."""
+    no_port_env.setenv(name, value)
+    with pytest.raises(BridgeUnavailableError, match=name):
+        bridge_client.configured_port()
+    with pytest.raises(BridgeUnavailableError, match=name):
+        _ = BridgeClient().port
+
+
+def test_surrounding_whitespace_in_a_port_variable_is_tolerated(no_port_env):
+    no_port_env.setenv("DD_BRIDGE_PORT", " 8788 ")
+    assert BridgeClient().port == 8788
+
+
+def test_host_comes_from_dd_bridge_host(no_port_env):
+    assert BridgeClient().host == "127.0.0.1"
+    no_port_env.setenv("DD_BRIDGE_HOST", "localhost")
+    assert BridgeClient().host == "localhost"
+    assert BridgeClient("127.0.0.2").host == "127.0.0.2"
+
+
+def test_live_identity_uses_the_given_client(monkeypatch):
+    """The server can hand doctor the client it already uses."""
+    from battlemap_mcp import installer
+
+    class Answer:
+        def request(self, cmd):
+            assert cmd == "ping"
+            return {"pong": True, "protocol": 1}
+
+    assert installer.live_bridge_identity(Answer()).status == "mismatch"
+
+
+def test_a_per_command_timeout_is_applied_and_not_sent(fake_bridge, monkeypatch):
+    """A caller may give one command a longer deadline."""
+    seen = []
+    real = socket.create_connection
+
+    def spy(address, timeout=None):
+        seen.append(timeout)
+        return real(address, timeout=timeout)
+
+    monkeypatch.setattr(bridge_client.socket, "create_connection", spy)
+    client = BridgeClient(port=fake_bridge.port, token="t", timeout=5.0)
+    client.request_within(42.0, "set_map_size", width=10, timeout="a param")
+    client.request("ping")
+    assert seen == [42.0, 5.0]
+    assert fake_bridge.received[0]["timeout"] == "a param"
+    assert fake_bridge.received[0]["width"] == 10
+    assert client.timeout == 5.0

@@ -26,7 +26,7 @@ def test_pruning_keeps_the_newest_generated_captures_and_preserves_user_files(
 ):
     monkeypatch.setattr(server, "_capture_root", lambda: tmp_path)
     oldest = capture(tmp_path, f"screenshot-{'a' * 32}.png", 1_000_000_000)
-    retained = capture(tmp_path, f"export-{'b' * 32}.webp", 2_000_000_000)
+    middle = capture(tmp_path, f"screenshot-{'e' * 32}.png", 2_000_000_000)
     newest = capture(tmp_path, "asset_preview.png", 3_000_000_000)
     user_file = capture(tmp_path, "holiday.png", 4_000_000_000)
     near_match = capture(tmp_path, f"screenshot-{'c' * 32}.jpg", 5_000_000_000)
@@ -36,11 +36,64 @@ def test_pruning_keeps_the_newest_generated_captures_and_preserves_user_files(
     assert server._prune_captures(keep=2) == 1
 
     assert not oldest.exists()
-    assert retained.exists()
+    assert middle.exists()
     assert newest.exists()
     assert user_file.exists()
     assert near_match.exists()
     assert user_dir.is_dir()
+
+
+def test_screenshots_never_push_out_an_export(tmp_path, monkeypatch):
+    """Exports are deliverables and shared one pool with screenshots."""
+    monkeypatch.setattr(server, "_capture_root", lambda: tmp_path)
+    export = capture(tmp_path, f"export-{'b' * 32}.webp", 1_000_000_000)
+    shots = [capture(tmp_path, f"screenshot-{i:032x}.png", 2_000_000_000 + i) for i in range(5)]
+
+    assert server._prune_captures(keep=2) == 3
+
+    assert export.exists()
+    assert [s.exists() for s in shots] == [False, False, False, True, True]
+
+
+def test_exports_are_kept_by_the_same_count_in_their_own_pool(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "_capture_root", lambda: tmp_path)
+    exports = [capture(tmp_path, f"export-{i:032x}.png", 1_000_000_000 + i) for i in range(3)]
+
+    assert server._prune_captures(keep=2) == 1
+
+    assert [e.exists() for e in exports] == [False, True, True]
+
+
+def test_retention_zero_keeps_the_file_whose_path_is_returned(tmp_path, monkeypatch):
+    """At 0 the reply named a file that pruning had just deleted."""
+    monkeypatch.setattr(server, "_capture_root", lambda: tmp_path)
+    monkeypatch.setenv(server.CAPTURE_RETENTION_ENV, "0")
+    older = capture(tmp_path, f"screenshot-{'a' * 32}.png", 1)
+
+    def request(command, **params):
+        path = tmp_path / params["name"]
+        path.write_bytes(image_bytes())
+        return {"path": str(path)}
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    shown = server.screenshot()
+
+    returned = shown[1].split("saved: ", 1)[1].split("\n", 1)[0]
+    assert os.path.exists(returned)
+    assert not older.exists()
+
+
+def test_retention_zero_keeps_a_returned_export(tmp_path, monkeypatch):
+    monkeypatch.setattr(server, "_capture_root", lambda: tmp_path)
+    monkeypatch.setenv(server.CAPTURE_RETENTION_ENV, "0")
+    export = tmp_path / f"export-{'a' * 32}.png"
+    export.write_bytes(image_bytes())
+
+    server._export_image(
+        {"state": "completed", "operation_id": "export-1", "path": str(export), "format": "png"}
+    )
+
+    assert export.exists()
 
 
 def test_clear_captures_removes_only_generated_files(tmp_path, monkeypatch):
@@ -83,7 +136,7 @@ def test_a_successful_screenshot_triggers_retention(tmp_path, monkeypatch):
         return {"path": str(path)}
 
     monkeypatch.setattr(server.bridge, "request", request)
-    monkeypatch.setattr(server, "_prune_captures", lambda: calls.append(True) or 0)
+    monkeypatch.setattr(server, "_prune_captures", lambda **_: calls.append(True) or 0)
 
     server.screenshot()
 
@@ -97,7 +150,7 @@ def test_successful_preview_and_export_trigger_retention(tmp_path, monkeypatch):
     export = tmp_path / f"export-{'a' * 32}.png"
     preview.write_bytes(image_bytes())
     export.write_bytes(image_bytes())
-    monkeypatch.setattr(server, "_prune_captures", lambda: calls.append(True) or 0)
+    monkeypatch.setattr(server, "_prune_captures", lambda **_: calls.append(True) or 0)
     monkeypatch.setattr(server.bridge, "request", lambda command, **params: {"path": str(preview)})
 
     server.preview_assets(["textures/objects/x.png"])
@@ -109,7 +162,6 @@ def test_successful_preview_and_export_trigger_retention(tmp_path, monkeypatch):
 
 
 def test_traces_keep_the_newest_three_and_leave_captures_alone(tmp_path, monkeypatch):
-    """Runtime behavior and validation."""
     monkeypatch.setattr(server, "_capture_root", lambda: tmp_path)
     traces = [capture(tmp_path, f"trace-{i:016x}.png", 1_000_000_000 + i) for i in range(4)] + [
         capture(tmp_path, "trace-region-832x832.jpg", 2_000_000_000)

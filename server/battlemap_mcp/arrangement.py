@@ -16,7 +16,8 @@ Pure functions over what the bridge already returns; nothing here touches the ma
 
 from __future__ import annotations
 
-WOXELS_PER_TILE = 256
+from .geometry import WOXELS_PER_TILE
+
 SCALE_TOLERANCE = 0.01
 ANGLE_TOLERANCE = 1.0
 

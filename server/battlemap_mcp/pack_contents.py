@@ -25,6 +25,7 @@ copied here.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,20 @@ PCK_MAGIC = 0x43504447  # "GDPC"
 # A real index entry's path is under a few hundred bytes. Anything far past
 # that is a corrupt or foreign file, not a pack worth reading further.
 MAX_PATH_BYTES = 4096
+# The most index entries read. FA_Objects_A, the largest pack measured, has
+# 258,246; a corrupt count of up to 2^32 would otherwise cost gigabytes.
+MAX_INDEX_ENTRIES = 2_000_000
+# Bytes one index entry takes at least: its path length, offset, size and md5.
+MIN_ENTRY_BYTES = 4 + 8 + 8 + 16
+# Everything a corrupt or hostile pack file can raise while it is read.
+READ_ERRORS = (
+    OSError,
+    ValueError,
+    UnicodeError,
+    struct.error,
+    RecursionError,
+    OverflowError,
+)
 # The largest pack.json or tags file read. FA_Objects_A's tags are 14.7 MB.
 MAX_TEXT_BYTES = 64 * 1024 * 1024
 # Folders under textures/ and the list_assets category each one fills.
@@ -116,6 +131,10 @@ def read_index(handle: BinaryIO) -> list[tuple[str, int, int]]:
         raise PackReadError("not a Godot PCK archive")
     handle.read(64)  # 16 reserved u32
     (count,) = struct.unpack("<I", handle.read(4))
+    if count > MAX_INDEX_ENTRIES:
+        raise PackReadError(f"index claims {count} entries, more than any real pack")
+    if count * MIN_ENTRY_BYTES > os.fstat(handle.fileno()).st_size - handle.tell():
+        raise PackReadError(f"index claims {count} entries, more than the file holds")
     entries = []
     for _ in range(count):
         (length,) = struct.unpack("<I", handle.read(4))
@@ -170,7 +189,7 @@ def read_pack(file: Path) -> Pack:
         if tags_entry is not None:
             try:
                 document = lenient_json(_read_text(handle, *tags_entry))
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, UnicodeDecodeError, RecursionError):
                 document = {}
             raw = document.get("tags", {}) if isinstance(document, dict) else {}
             for tag, paths in raw.items() if isinstance(raw, dict) else ():
@@ -195,14 +214,17 @@ _cache: dict[Path, tuple[tuple[int, int], Pack | PackReadError]] = {}
 
 def load_pack(file: Path) -> Pack:
     """read_pack, remembered until the file's size or mtime changes."""
-    resolved = file.resolve()
-    stat = resolved.stat()
+    try:
+        resolved = file.resolve()
+        stat = resolved.stat()
+    except (OSError, RuntimeError) as error:  # RuntimeError: a symlink loop (3.12)
+        raise PackReadError(str(error)) from error
     key = (stat.st_size, stat.st_mtime_ns)
     cached = _cache.get(resolved)
     if cached is None or cached[0] != key:
         try:
             result: Pack | PackReadError = read_pack(resolved)
-        except (OSError, PackReadError, ValueError, UnicodeDecodeError, struct.error) as error:
+        except READ_ERRORS as error:
             result = error if isinstance(error, PackReadError) else PackReadError(str(error))
         cached = (key, result)
         _cache[resolved] = cached
@@ -231,6 +253,39 @@ def assets_directory() -> Path:
     return folder
 
 
+def thumbnail_name(res_path: str) -> str:
+    """The name Dungeondraft caches an asset's thumbnail under, without `.png`.
+
+    `user://.thumbnails/<md5 of the res:// path>.png`, 64 px. Checked against a
+    real warm cache on 2026-11-29 (macOS, 1.2.0.1): every listed image of four
+    packs had one, and the images Dungeondraft does not list had none.
+    """
+    return hashlib.md5(res_path.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def cached_thumbnails(folder: Path) -> set[str]:
+    """Names of the thumbnails in Dungeondraft's cache folder; a listing only."""
+    try:
+        return {entry.name[:-4] for entry in os.scandir(folder) if entry.name.endswith(".png")}
+    except OSError:
+        return set()
+
+
+def images_without_thumbnail(pack: Pack, cached: set[str]) -> int | None:
+    """How many of a pack's listed images Dungeondraft has not thumbnailed.
+
+    None for a pack whose author opted out: its contents are not read.
+    """
+    if pack.restricted:
+        return None
+    return sum(
+        1
+        for rows in pack.assets.values()
+        for path, _tags in rows
+        if thumbnail_name(path) not in cached
+    )
+
+
 def _version_key(pack: Pack) -> tuple:
     numbers = [int(part) for part in re.findall(r"\d+", str(pack.info.get("version", "")))]
     return (numbers, pack.file.stat().st_mtime_ns)
@@ -250,7 +305,7 @@ def discover(folder: Path, mounted_versions: dict[str, str] | None = None) -> di
             continue
         try:
             pack = load_pack(file)
-        except (OSError, PackReadError) as error:
+        except PackReadError as error:
             unreadable.append({"file": file.name, "reason": str(error)})
             continue
         by_id.setdefault(pack.id, []).append(pack)

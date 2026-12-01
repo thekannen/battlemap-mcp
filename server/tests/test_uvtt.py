@@ -295,7 +295,6 @@ def test_an_unreadable_path_is_a_validation_error(tmp_path, fake_map):
 
 
 def test_open_portals_come_in_as_windows(tmp_path, fake_map):
-    """Runtime behavior and validation."""
     path = _export(
         tmp_path,
         portals=[
@@ -314,7 +313,6 @@ def test_open_portals_come_in_as_windows(tmp_path, fake_map):
 
 
 def test_light_range_is_the_editors_range_both_ways(monkeypatch):
-    """Runtime behavior and validation."""
     sent = []
 
     def bridge(cmd, **kw):
@@ -458,7 +456,6 @@ def test_light_blockers_get_outlines_from_what_the_bridge_reports():
 
 
 def test_wall_color_tints_every_imported_wall(tmp_path, fake_map):
-    """Runtime behavior and validation."""
     preview = server.import_dd2vtt(str(_export(tmp_path)), wall_color="#d8c49a")
     assert preview["wall_color"] == "#d8c49a"
     server.import_dd2vtt(str(_export(tmp_path)), confirm=True, trace=False, wall_color="#d8c49a")
@@ -469,3 +466,94 @@ def test_a_bad_wall_color_is_refused_before_anything_is_read(tmp_path, fake_map)
     with pytest.raises(ValidationError):
         server.import_dd2vtt(str(_export(tmp_path)), wall_color="sandstone")
     assert fake_map.calls == []
+
+
+def _encoded(image: Image.Image, fmt: str) -> str:
+    buffer = io.BytesIO()
+    image.save(buffer, fmt)
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
+@pytest.mark.parametrize("fmt", ["BMP", "TIFF", "GIF"])
+def test_an_embedded_image_in_another_format_is_refused(tmp_path, fmt):
+    """Only the formats Dungeondraft writes reach a decoder."""
+    export = uvtt.read(_export(tmp_path, image=_encoded(Image.new("RGB", (64, 64)), fmt)))
+    with pytest.raises(uvtt.UvttError, match="PNG, WEBP or JPEG"):
+        uvtt.decoded_image(export)
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "WEBP", "JPEG"])
+def test_an_embedded_png_webp_or_jpeg_decodes(tmp_path, fmt):
+    export = uvtt.read(_export(tmp_path, image=_encoded(Image.new("RGB", (64, 32)), fmt)))
+    with uvtt.decoded_image(export) as image:
+        assert image.size == (64, 32)
+
+
+def test_decoding_never_swaps_pillows_global_limit(tmp_path):
+    """A save/restore pair raced across worker threads; the limit is now fixed."""
+    from battlemap_mcp import image_import
+
+    image_import.pillow()
+    before = Image.MAX_IMAGE_PIXELS
+    export = uvtt.read(_export(tmp_path))
+    uvtt.decoded_image(export).close()
+    uvtt.write_trace_image(export, tmp_path / "out")
+    assert Image.MAX_IMAGE_PIXELS == before == image_import.PIXEL_LIMIT
+
+
+def test_an_import_past_the_undo_cap_is_refused_before_building(tmp_path, fake_map, monkeypatch):
+    """Past max_undo the import evicted its own checkpoint."""
+    original = fake_map.request
+
+    def small_history(cmd, **params):
+        reply = original(cmd, **params)
+        if cmd == "get_status":
+            reply["max_undo"] = 2
+        return reply
+
+    monkeypatch.setattr(server.bridge, "request", small_history)
+    preview = server.import_dd2vtt(str(_export(tmp_path)))
+    assert preview["undo_steps"] == 4 and "undo_steps_warning" in preview
+    refused = server.import_dd2vtt(str(_export(tmp_path)), confirm=True)
+    assert refused["changed"] is False and "walls=false" in refused["refused"]
+    assert [cmd for cmd, _ in fake_map.calls if cmd != "get_status"] == []
+
+
+def test_the_checkpoint_is_opened_before_the_resize(tmp_path, fake_map):
+    """A refused checkpoint used to leave the map resized and nothing imported."""
+    fake_map.tiles = (30, 20)
+    server.import_dd2vtt(str(_export(tmp_path)), confirm=True, resize=True, trace=False)
+    order = [cmd for cmd, _ in fake_map.calls if cmd != "get_status"]
+    assert order.index("checkpoint") < order.index("set_map_size")
+
+
+def test_losing_the_bridge_mid_import_returns_what_was_built(tmp_path, fake_map, monkeypatch):
+    """A BridgeUnavailableError aborted with a partial import and no result."""
+    original = fake_map.request
+
+    def vanish_at_portals(cmd, **params):
+        if cmd == "add_portal":
+            raise server.BridgeUnavailableError("gone", last_command={"cmd": cmd})
+        return original(cmd, **params)
+
+    monkeypatch.setattr(server.bridge, "request", vanish_at_portals)
+    result = server.import_dd2vtt(str(_export(tmp_path)), confirm=True, trace=False)
+    assert result["changed"] == "partial"
+    assert len(result["wall_ids"]) == 1 and result["light_ids"] == []
+    assert "gone" in result["stopped"] and "get_status" in result["next"]
+    assert not fake_map.sent("add_light")
+
+
+def test_a_refused_trace_keeps_the_import_report(tmp_path, fake_map, monkeypatch):
+    """A bridge refusal of the trace discarded every id after every edit."""
+    original = fake_map.request
+
+    def refuse_trace(cmd, **params):
+        if cmd == "set_trace_image":
+            raise server.BridgeCommandError("this build exposes no TraceImage tool")
+        return original(cmd, **params)
+
+    monkeypatch.setattr(server.bridge, "request", refuse_trace)
+    result = server.import_dd2vtt(str(_export(tmp_path)), confirm=True)
+    assert result["changed"] is True and len(result["wall_ids"]) == 1
+    assert "TraceImage" in result["trace"]["error"]

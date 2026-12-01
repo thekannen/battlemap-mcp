@@ -58,6 +58,18 @@ def launcher_images(executable: str, argv0: str, base: str) -> set[str]:
     return {_image_key(path) for path in paths if path} - {_image_key(base)}
 
 
+# uvx runs uv, which runs the tool's console script, and each waits for its
+# child: watching either kept a busy companion alive after its client died.
+# Matched by name, so another such shim needs adding here.
+_UV_LAUNCHERS = frozenset({"uv.exe", "uvx.exe", "uvw.exe"})
+
+
+def is_launcher(image: str, launchers: set[str]) -> bool:
+    """Whether `image` is a launcher to look past on the way to the client."""
+    key = _image_key(image)
+    return key in launchers or os.path.basename(key).lower() in _UV_LAUNCHERS
+
+
 # Defined per platform at module level, which is how type checkers narrow
 # sys.platform: ctypes.WinDLL exists only on Windows.
 if sys.platform == "win32":
@@ -142,7 +154,7 @@ if sys.platform == "win32":
         )
         for _ in range(4):
             image = _image_of(kernel32, parent)
-            if image is None or _image_key(image) not in launchers:
+            if image is None or not is_launcher(image, launchers):
                 break
             grandparent = _parent_of(kernel32, parent)
             if not grandparent:
@@ -164,10 +176,79 @@ if sys.platform == "win32":
         if kernel32.WaitForSingleObject(handle, infinite) == wait_object_0:
             _exit()
 
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = (
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        )
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = tuple((name, ctypes.c_uint64) for name in ("r", "w", "o", "rb", "wb", "ob"))
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = (
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    _jobs: list[int] = []
+
+    def contain_child(process_handle: int) -> bool:
+        """End `process_handle` whenever this process ends, however it ends."""
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
+        kernel32.SetInformationJobObject.argtypes = (
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        )
+        kernel32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return False
+        limits = _ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        extended_limit_information = 9
+        if not kernel32.SetInformationJobObject(
+            job, extended_limit_information, ctypes.byref(limits), ctypes.sizeof(limits)
+        ) or not kernel32.AssignProcessToJobObject(job, process_handle):
+            kernel32.CloseHandle(job)
+            return False
+        _jobs.append(job)
+        return True
+
+    def resume_process(process_handle: int) -> None:
+        """Let a child created with CREATE_SUSPENDED run (NtResumeProcess)."""
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = (wintypes.HANDLE,)
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        status = ntdll.NtResumeProcess(process_handle)
+        if status != 0:
+            raise OSError(f"NtResumeProcess failed: 0x{status & 0xFFFFFFFF:08x}")
+
 else:
 
     def _watch_windows(parent: int, poll: float) -> None:
         raise OSError("the Windows parent watchdog runs only on Windows")
+
+    def contain_child(process_handle: int) -> bool:
+        raise OSError("Job Objects exist only on Windows")
+
+    def resume_process(process_handle: int) -> None:
+        raise OSError("suspended processes are only created on Windows")
 
 
 def start(poll: float = POLL_SECONDS) -> threading.Thread | None:

@@ -9,6 +9,8 @@ import ast
 import pathlib
 import re
 
+from check_gdscript import _mask, matches
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SERVER = ROOT / "server/battlemap_mcp/server.py"
 MOD = ROOT / "mod/battlemap-mcp-bridge/scripts/tools/mcp_bridge.gd"
@@ -17,8 +19,16 @@ MOD = ROOT / "mod/battlemap-mcp-bridge/scripts/tools/mcp_bridge.gd"
 IMPLICIT = {"cmd", "token"}
 
 
-def sent_keys() -> dict[str, set[str]]:
-    """cmd -> keys the Python side can send."""
+# Each says whether a key was sent before anything reads it.
+GUARD_HELPERS = ("_color_requested",)
+
+
+def sent_keys(always: dict[str, set[str]] | None = None) -> dict[str, set[str]]:
+    """cmd -> keys the Python side can send.
+
+    `always`, when given, is filled with the keys every call site sends whatever
+    its arguments: keywords and the splatted dict's literal.
+    """
     tree = ast.parse(SERVER.read_text(encoding="utf-8"))
     out: dict[str, set[str]] = {}
     for fn in ast.walk(tree):
@@ -36,8 +46,10 @@ def sent_keys() -> dict[str, set[str]]:
             if kw.arg is None and isinstance(kw.value, ast.Name)
         }
 
-        # Keys accumulated into that params dict inside this function.
+        # Keys accumulated into that params dict inside this function, and the
+        # ones its literal starts with, which are there on every path.
         bag: set[str] = set()
+        literal: set[str] = set()
         for node in ast.walk(fn):
             if isinstance(node, ast.Assign):
                 tgt = node.targets[0]
@@ -46,7 +58,8 @@ def sent_keys() -> dict[str, set[str]]:
                     and tgt.id in splatted
                     and isinstance(node.value, ast.Dict)
                 ):
-                    bag |= {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+                    literal |= {k.value for k in node.value.keys if isinstance(k, ast.Constant)}
+                    bag |= literal
                 elif (
                     isinstance(tgt, ast.Subscript)
                     and isinstance(tgt.value, ast.Name)
@@ -64,8 +77,12 @@ def sent_keys() -> dict[str, set[str]]:
                 continue
             cmd = node.args[0].value
             keys = {kw.arg for kw in node.keywords if kw.arg}
+            sure = set(keys)
             if any(kw.arg is None for kw in node.keywords):
                 keys |= bag
+                sure |= literal
+            if always is not None:
+                always[cmd] = always[cmd] & sure if cmd in always else sure
             out.setdefault(cmd, set()).update(keys)
     return out
 
@@ -75,8 +92,8 @@ def read_keys() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
     src = MOD.read_text(encoding="utf-8")
     # Only the `match cmd:` block, so a `!= "yes":` guard followed by a return
     # on the next line cannot be mistaken for a dispatch entry.
-    body = src.split("\tmatch cmd:\n", 1)[1]
-    dispatch = dict(re.findall(r'\t\t"(\w+)":\s*return\s+(_\w+)\(', body))
+    body = src.split("\tmatch cmd:\n", 1)[1].split("\nfunc ", 1)[0]
+    dispatch = dispatch_entries(body)
 
     bodies: dict[str, str] = {}
     for block in re.split(r"\n(?=func )", src):
@@ -88,14 +105,25 @@ def read_keys() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         if handler in seen or handler not in bodies:
             return set(), set()
         seen.add(handler)
-        body = bodies[handler]
-        allk = set(re.findall(r'req(?:uest)?[\.\[]\s*"?(?:get\(")?(\w+)', body))
-        allk |= set(re.findall(r'req\.(?:get|has)\("(\w+)"', body))
-        hard = set(re.findall(r'req\["(\w+)"\]', body))
-        guarded = set(re.findall(r'req\.has\("(\w+)"\)', body))
-        guarded |= set(re.findall(r'req\.get\("(\w+)"', body))
+        code = _mask(bodies[handler], strings=False)
+        masked = _mask(bodies[handler])
+
+        def found(pattern: str) -> list[str]:
+            # Not in a string, and not the tail of another name (light_req).
+            return [m.group(1) for m in matches(rf"(?<!\w){pattern}", code, masked)]
+
+        request = r"req(?:uest)?"
+        hard = set(found(rf'{request}\["(\w+)"\]'))
+        got = set(found(rf'{request}\.get\("(\w+)"'))
+        # req.key, but not a Dictionary method such as req.size().
+        dotted = set(found(rf"{request}\.(\w+)\b(?!\s*\()"))
+        guarded = got | set(found(rf'{request}\.has\("(\w+)"\)'))
+        for helper in GUARD_HELPERS:
+            guarded |= set(found(rf'{helper}\(\s*{request}\s*,\s*"(\w+)"'))
+        # has() alone reads nothing, so it never makes a sent key "read".
+        allk = hard | got | dotted
         # Helpers that take req and read more keys out of it.
-        for helper in re.findall(r"(_\w+)\(req[,)]", body):
+        for helper in re.findall(r"(_\w+)\([^()\n]*\breq\b", masked):
             a, h = keys_in(helper, seen)
             allk |= a
             hard |= h
@@ -103,27 +131,50 @@ def read_keys() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
 
     read: dict[str, set[str]] = {}
     unguarded: dict[str, set[str]] = {}
-    for cmd, handler in dispatch.items():
-        a, h = keys_in(handler, set())
-        read[cmd] = a
-        unguarded[cmd] = h
+    for cmd, handlers in dispatch.items():
+        read[cmd], unguarded[cmd] = set(), set()
+        for handler in handlers:
+            a, h = keys_in(handler, set())
+            read[cmd] |= a
+            unguarded[cmd] |= h
     return read, unguarded
 
 
+def dispatch_entries(body: str) -> dict[str, list[str]]:
+    """cmd -> the handlers its match arm calls, however the arm is written."""
+    entries: dict[str, list[str]] = {}
+    current: list[str] = []
+    for line in _mask(body, strings=False).split("\n"):
+        arm = re.match(r'\t\t((?:"\w+"\s*,\s*)*"\w+")\s*:(.*)$', line)
+        if arm:
+            current = re.findall(r'"(\w+)"', arm.group(1))
+            for cmd in current:
+                entries[cmd] = []
+            line = arm.group(2)
+        elif not line.startswith("\t\t\t"):
+            if line.strip():
+                current = []
+            continue
+        for cmd in current:
+            entries[cmd] += re.findall(r"(?<![\w.])(_\w+)\(", line)
+    return entries
+
+
 def main() -> int:
-    sent = sent_keys()
+    always: dict[str, set[str]] = {}
+    sent = sent_keys(always)
     read, unguarded = read_keys()
     problems = []
 
     for cmd, keys in sorted(sent.items()):
         if cmd not in read:
-            continue  # handler not found by the dispatch regex; check_gdscript covers this
+            problems.append(f"UNKNOWN {cmd} — a tool sends it and the mod does not dispatch it")
+            continue
         for k in sorted(keys - read[cmd] - IMPLICIT):
             problems.append(f"UNREAD  {cmd}.{k} — tool sends it, handler never reads it")
-        for k in sorted(unguarded[cmd] - keys - IMPLICIT):
-            problems.append(
-                f'MISSING {cmd}.{k} — handler reads req["{k}"] unguarded, tool never sends it'
-            )
+        for k in sorted(unguarded[cmd] - always[cmd] - IMPLICIT):
+            how = "only sometimes sends it" if k in keys else "never sends it"
+            problems.append(f'MISSING {cmd}.{k} — handler reads req["{k}"] unguarded, tool {how}')
 
     for cmd in sorted(set(read) - set(sent)):
         if cmd.startswith("debug_"):

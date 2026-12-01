@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Bounded adversarial checks against an explicitly named disposable live map.
+"""Bounded adversarial transport checks against a running bridge.
 
-Uses at most one extra socket, 1 KiB of blank frames, and a six-second keepalive.
-Run separately from other live suites: python tools/verify_transport.py --port N --map uat-...
-No token, request bodies, local paths, or raw responses are printed.
-"""
+Uses at most one extra socket, 1 KiB of blank frames, two 100 KiB nested
+frames, and a six-second keepalive. Point it only at a scratch map you own,
+whose file name starts with uat-: python tools/verify_transport.py --port N
+--map uat-NAME. No token, request bodies, local paths, or raw responses are
+printed."""
 
 from __future__ import annotations
 
@@ -18,6 +19,11 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from battlemap_mcp.bridge_client import BridgeClient  # noqa: E402
+from battlemap_mcp.errors import BridgePeerUntrustedError, MapReplacedError  # noqa: E402
+
+# The keys an authenticated ping adds for other mods; the unauthenticated
+# diagnostic ping must carry none of them.
+MOD_KEYS = ("unofficial_patch", "soft_shadows", "animated_doors", "theme_search", "better_terrain")
 
 
 def send(peer, value):
@@ -63,7 +69,8 @@ def main():
         diagnostic = read(peer)["result"]
         assert diagnostic["pong"] is True
         assert "bridge_root" not in diagnostic and "process_id" not in diagnostic
-    print("PASS runtime location requires authenticated ping")
+        assert not [key for key in MOD_KEYS if key in diagnostic], "mod state before auth"
+    print("PASS runtime location and mod state require authenticated ping")
 
     def handshake(peer):
         return client._handshake(peer, time.monotonic() + 5)
@@ -116,6 +123,97 @@ def main():
             assert elapsed >= 0.25, "blank frames bypassed the frame allowance"
             print(f"PASS blank-frame allowance: 256 frames drained in {elapsed:.3f}s")
 
+    # Godot 3.4.2's JSON parser recurses per bracket with no limit, so before
+    # the depth bound one unauthenticated line could overflow the editor's
+    # stack. Each case must answer AND leave the bridge answering.
+    deep = "[" * 100_000
+    with connect() as peer:
+        peer.sendall(deep.encode() + b"\n")
+        refused = read(peer)
+        assert refused.get("ok") is False and "nested" in refused.get("error", ""), refused
+    assert client.request("ping")["pong"]
+    print("PASS unauthenticated deeply nested frame refused before parsing")
+
+    with connect() as peer:
+        nonces = handshake(peer)
+        send(peer, envelope(nonces, deep))
+        response = client._verify_response(read(peer), nonces)
+        assert response["ok"] is False, response
+    assert client.request("ping")["pong"]
+    print("PASS authenticated deeply nested body refused before parsing")
+
+    with connect() as peer:
+        nonces = handshake(peer)
+        nested: list = []
+        for _ in range(62):
+            nested = [nested]
+        send(peer, envelope(nonces, json.dumps({"cmd": "ping", "nest": nested})))
+        response = client._verify_response(read(peer), nonces)
+        assert response["ok"] is True, "a body 64 deep was refused"
+    print("PASS a body nested 64 deep is still served")
+
+    # The bridge instance sits inside the MAC'd payload: an envelope whose
+    # payload names another instance must fail verification.
+    with connect() as peer:
+        nonces = handshake(peer)
+        send(peer, envelope(nonces, json.dumps({"cmd": "ping"})))
+        reply = read(peer)
+    verified = client._verify_response(reply, nonces)
+    instance = verified["bridge_instance"]
+    assert type(instance) is int and instance == identity["bridge_instance"], verified
+    forged = json.loads(reply["payload"])
+    forged["bridge_instance"] = instance + 1
+    try:
+        client._verify_response({**reply, "payload": json.dumps(forged)}, nonces)
+    except BridgePeerUntrustedError:
+        pass
+    else:
+        raise AssertionError("a reply naming another instance verified")
+    print("PASS bridge_instance is inside the authenticated reply")
+
+    # A pinned request reaches only its instance.
+    with client.pinned(instance):
+        assert client.request("ping")["pong"]
+    try:
+        with client.pinned(instance + 1):
+            client.request("get_status")
+    except MapReplacedError:
+        pass
+    else:
+        raise AssertionError("a request pinned to another instance was served")
+    print("PASS a request pinned to another instance is refused before it runs")
+
+    def text_round_trip(label, value):
+        made = client.request(
+            "add_text", text=value, x=status["map_center"][0], y=status["map_center"][1]
+        )
+        try:
+            read_back = client.request("get_element", id=made["id"])["text"]
+        finally:
+            client.request("delete_element", id=made["id"])
+        assert read_back == value, f"{label}: {read_back!r} != {value!r}"
+        print(f"PASS {label} text survives request and reply")
+
+    text_round_trip("non-ASCII", "é漢字 Ω")
+    text_round_trip("non-BMP", "dragon 🐉 lair")
+    # Godot writes these raw (and a vertical tab as \v); the reply must parse.
+    text_round_trip("control-character", "a\x01b\x0bc\x1fd\x7fe")
+
+    # json.dumps cannot write 1e999, which Godot reads as infinity: send it raw.
+    with connect() as peer:
+        nonces = handshake(peer)
+        center = status["map_center"]
+        body = f'{{"cmd":"add_light","x":{center[0]},"y":{center[1]},"energy":1e999}}'
+        send(peer, envelope(nonces, body))
+        made = client._verify_response(read(peer), nonces)
+    assert made.get("ok"), made
+    try:
+        light = client.request("get_element", id=made["result"]["id"])
+    finally:
+        client.request("delete_element", id=made["result"]["id"])
+    assert light["energy"] is None and light["color"], light
+    print("PASS a non-finite value in a reply arrives as null")
+
     with connect() as peer:
         started = time.monotonic()
         handshake(peer)
@@ -136,7 +234,7 @@ def main():
         assert closed and 4.5 <= elapsed < 6, "hello/keepalive bypassed the absolute deadline"
     print(f"PASS unauthenticated hello plus keepalive closed after {elapsed:.3f}s")
     assert client.request("ping")["pong"]
-    print("7/7 transport checks passed; bridge remains responsive")
+    print("all transport checks passed; bridge remains responsive")
 
 
 if __name__ == "__main__":

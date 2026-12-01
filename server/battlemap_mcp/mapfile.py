@@ -12,6 +12,7 @@ tile, one channel per slot (slots 1-4, then 5-8). A 48x27 map's splat is
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import statistics
@@ -31,25 +32,65 @@ class MapFileError(ValueError):
     """The file is not a Dungeondraft map this module can read."""
 
 
+# A `\v` escape: one backslash more than an even run of escaped backslashes.
+_VERTICAL_TAB = re.compile(r"(?<!\\)((?:\\\\)*)\\v")
+
+
+def loads(text: str) -> Any:
+    """Parse map JSON as Dungeondraft (Godot 3.4) writes it.
+
+    Control characters in labels are written raw, and a vertical tab as `\\v`,
+    which JSON has no escape for.
+    """
+    if "\\v" in text:
+        text = _VERTICAL_TAB.sub(r"\1\\u000b", text)
+    return json.loads(text, strict=False)
+
+
 def load(path: Path) -> dict[str, Any]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise MapFileError(f"cannot read {path}: {exc.strerror or exc}") from exc
-    except (UnicodeDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise MapFileError(f"{path.name} is not a Dungeondraft map (not valid JSON)") from exc
     if not isinstance(raw, dict) or not isinstance(raw.get("world"), dict):
         raise MapFileError(f"{path.name} has no 'world'; is it a .dungeondraft_map?")
     return raw
 
 
+def _float(value: Any, *, strings: bool = True) -> float | None:
+    """A finite number from a JSON number (or numeric string), else None.
+
+    Python's json reads NaN and Infinity, and a hand-edited map can hold
+    anything, so every number a summary reports goes through here.
+    """
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
+    if isinstance(value, str) and not strings:
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _finite(values: Any) -> list[float]:
+    """The finite JSON numbers among `values`; strings do not count."""
+    found = (_float(value, strings=False) for value in values)
+    return [number for number in found if number is not None]
+
+
 def _numbers(literal: Any) -> list[float]:
-    """The numbers inside a Godot literal such as `Vector2( 1, 2 )`."""
-    if isinstance(literal, int | float) and not isinstance(literal, bool):
-        return [float(literal)]
-    if not isinstance(literal, str) or "(" not in literal:
+    """The finite numbers inside a Godot literal such as `Vector2( 1, 2 )`."""
+    if not isinstance(literal, str):
+        number = _float(literal)
+        return [] if number is None else [number]
+    if "(" not in literal:
         return []
-    return [float(n) for n in NUMBER.findall(literal.split("(", 1)[1])]
+    found = (_float(n) for n in NUMBER.findall(literal.split("(", 1)[1]))
+    return [n for n in found if n is not None]
 
 
 def _bytes(literal: Any) -> bytes:
@@ -91,7 +132,7 @@ def _wall_portals(level: dict) -> list[dict]:
 
 
 def _layers(items: list[dict]) -> list[int]:
-    return sorted({int(i["layer"]) for i in items if isinstance(i.get("layer"), int | float)})
+    return sorted({int(layer) for layer in _finite(i.get("layer") for i in items)})
 
 
 def _terrain(level: dict, width: int, height: int) -> dict[str, Any] | None:
@@ -182,7 +223,7 @@ def _paths(level: dict) -> list[dict]:
         {
             "texture": texture,
             "count": len(items),
-            "widths": sorted({round(float(p.get("width", 1) or 1), 3) for p in items}),
+            "widths": sorted({round(_float(p.get("width")) or 1.0, 3) for p in items}),
             "layers": _layers(items),
         }
         for texture, items in sorted(grouped.items(), key=lambda kv: (-len(kv[1]), kv[0]))
@@ -210,7 +251,7 @@ def _portals(level: dict) -> dict[str, Any]:
 
 def _lights(level: dict) -> dict[str, Any]:
     lights = _list(level, "lights")
-    ranges = [float(x["range"]) for x in lights if isinstance(x.get("range"), int | float)]
+    ranges = _finite(x.get("range") for x in lights)
     return {
         "count": len(lights),
         "range": {"min": min(ranges), "max": max(ranges)} if ranges else None,
@@ -257,15 +298,39 @@ def _local_path(path: str) -> bool:
     return _LOCAL_PATH.fullmatch(path) is not None
 
 
+def _size(world: dict, name: str) -> tuple[int, int]:
+    """The map's size in tiles; a map without a readable one is refused."""
+    sides = []
+    for key in ("width", "height"):
+        value = world.get(key) or 0
+        side = _float(value)
+        if side is None or side < 0 or side != int(side):
+            raise MapFileError(f"{name} has an unreadable map size ({key}: {str(value)[:40]!r})")
+        sides.append(int(side))
+    return sides[0], sides[1]
+
+
 def summarise(
     raw: dict, installed: dict[str, str] | None, path: Path | None = None
 ) -> dict[str, Any]:
     """The summary of a parsed map; `installed` maps pack id to pack name, or
     is None when the installed packs are unknown (each pack's `installed` is
-    then None and none is reported missing)."""
+    then None and none is reported missing).
+
+    A map whose size cannot be read, or one nested too deeply to walk, raises
+    MapFileError; junk in a single element is skipped.
+    """
+    try:
+        return _summarise(raw, installed, path)
+    except RecursionError as exc:
+        name = path.name if path else "the map"
+        raise MapFileError(f"{name} is nested too deeply to be a Dungeondraft map") from exc
+
+
+def _summarise(raw: dict, installed: dict[str, str] | None, path: Path | None) -> dict[str, Any]:
     header: dict[str, Any] = raw["header"] if isinstance(raw.get("header"), dict) else {}
     world = raw["world"]
-    width, height = int(world.get("width") or 0), int(world.get("height") or 0)
+    width, height = _size(world, path.name if path else "the map")
     manifest = [p for p in header.get("asset_manifest") or [] if isinstance(p, dict)]
     use = _pack_use(raw)
     included = {str(p.get("id")) for p in manifest}

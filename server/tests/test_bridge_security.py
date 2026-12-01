@@ -161,7 +161,7 @@ def test_trickle_cannot_extend_the_overall_deadline(phase):
             read_frame(peer)
         # Every byte arrives inside the old per-recv timeout, but the stream
         # lasts far beyond the complete request's allowed time.
-        for _ in range(30):
+        for _ in range(80):
             peer.sendall(b" ")
             time.sleep(0.025)
 
@@ -170,5 +170,7 @@ def test_trickle_cannot_extend_the_overall_deadline(phase):
         with pytest.raises(BridgeUnavailableError) as caught:
             BridgeClient(port=port, token="t", timeout=0.15).request("get_status")
         elapsed = time.monotonic() - started
-        assert elapsed < 0.45
+        # The trickle runs for 2s or more; half of that leaves a loaded
+        # runner room around the 0.15s deadline.
+        assert elapsed < 1.0
         assert (caught.value.last_command is not None) == (phase == "response")

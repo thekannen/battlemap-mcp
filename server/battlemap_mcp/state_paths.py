@@ -26,3 +26,24 @@ def state_dir(*, _platform: str | None = None) -> Path:
         value = os.environ.get("XDG_STATE_HOME", "")
         base = Path(value) if value and Path(value).is_absolute() else home / ".local" / "state"
     return base / STATE_DIRECTORY
+
+
+def make_private_dirs(folder: Path) -> None:
+    """Create `folder` and any missing parents as 0700; never touch one that exists.
+
+    `mkdir(parents=True)` gives every new parent the umask's mode (0755), so
+    the state folder made by the first skill fetch, before the mod had ever
+    hardened it, was readable by other users. Windows ignores the mode; a new
+    folder there inherits the user's own ACL.
+    """
+    missing = []
+    while not folder.exists():
+        missing.append(folder)
+        if folder.parent == folder:
+            break
+        folder = folder.parent
+    for path in reversed(missing):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            continue  # made meanwhile by another process: its mode is its own

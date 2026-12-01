@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
+from importlib.resources.abc import Traversable
+from pathlib import Path
 from typing import Any
 
 from .errors import ValidationError
@@ -21,12 +24,40 @@ INDEX = "skill-index.json"
 SHARED = "_shared"
 
 
-def _root():
-    return skills_payload_root()
+class Library:
+    def __init__(
+        self, root: Path | Traversable | None = None, data: Mapping[str, bytes] | None = None
+    ) -> None:
+        self._root = root if root is not None or data is not None else skills_payload_root()
+        self._data = data
 
+    def text(self, key: str) -> str:
+        if self._data is not None:
+            return self._data[key].decode("utf-8")
+        assert self._root is not None
+        return self._root.joinpath(*key.split("/")).read_text(encoding="utf-8")
 
-def _index() -> list[dict[str, Any]]:
-    return json.loads(_root().joinpath(INDEX).read_text(encoding="utf-8"))["skills"]
+    def index(self) -> list[dict[str, Any]]:
+        return json.loads(self.text(INDEX))["skills"]
+
+    def files(self) -> list[str]:
+        """Every readable file, keyed by its path relative to the skills folder."""
+        found = [f"{entry['name']}/SKILL.md" for entry in self.index()]
+        if self._data is not None:
+            shared = sorted(k for k in self._data if k.startswith(f"{SHARED}/"))
+        else:
+            assert self._root is not None
+            folder = self._root.joinpath(SHARED)
+            shared = (
+                [
+                    f"{SHARED}/{item.name}"
+                    for item in folder.iterdir()
+                    if item.name.endswith(".md") and item.is_file()
+                ]
+                if folder.is_dir()
+                else []
+            )
+        return found + [k for k in shared if k.endswith(".md")]
 
 
 def _description(text: str) -> str:
@@ -39,19 +70,9 @@ def _description(text: str) -> str:
     return ""
 
 
-def files() -> dict[str, Any]:
-    """Every readable file, keyed by its path relative to the skills folder."""
-    root = _root()
-    found: dict[str, Any] = {}
-    for entry in _index():
-        name = entry["name"]
-        found[f"{name}/SKILL.md"] = root.joinpath(name, "SKILL.md")
-    shared = root.joinpath(SHARED)
-    if shared.is_dir():
-        for item in shared.iterdir():
-            if item.name.endswith(".md") and item.is_file():
-                found[f"{SHARED}/{item.name}"] = item
-    return found
+def files(library: Library | None = None) -> list[str]:
+    """Every readable file of `library` (the packed skills by default)."""
+    return (library or Library()).files()
 
 
 def _key(requested: str, base: str = "") -> str:
@@ -69,7 +90,7 @@ def _key(requested: str, base: str = "") -> str:
     return "/".join(parts)
 
 
-def _links(key: str, text: str, known: dict[str, Any]) -> list[str]:
+def _links(key: str, text: str, known: set[str]) -> list[str]:
     """The files this one links to, as keys get_skill(file=...) accepts."""
     out: list[str] = []
     for target in re.findall(r"\]\(([^)#\s]+\.md)\)", text):
@@ -79,10 +100,12 @@ def _links(key: str, text: str, known: dict[str, Any]) -> list[str]:
     return out
 
 
-def listing() -> dict[str, Any]:
+def listing(library: Library | None = None, served: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Every skill with when to use it; `served` says which copy and why."""
+    library = library or Library()
     entries = []
-    for entry in _index():
-        text = _root().joinpath(entry["name"], "SKILL.md").read_text(encoding="utf-8")
+    for entry in library.index():
+        text = library.text(f"{entry['name']}/SKILL.md")
         entries.append(
             {
                 "name": entry["name"],
@@ -90,29 +113,33 @@ def listing() -> dict[str, Any]:
                 "also_read": entry.get("requires", []),
             }
         )
-    return {
+    result: dict[str, Any] = {
         "skills": entries,
         "note": (
             "Read the skill that fits the request with get_skill(name) before "
             "building, then the files it links to with get_skill(file=...)."
         ),
     }
+    if served is not None:
+        result["served"] = served
+    return result
 
 
-def read(name: str = "", file: str = "") -> str:
+def read(name: str = "", file: str = "", library: Library | None = None) -> str:
     """One skill or shared file as markdown, with what it links to appended."""
-    known = files()
+    library = library or Library()
+    known = set(library.files())
     if file:
         key = _key(file)
     else:
         key = f"{name.strip()}/SKILL.md"
     if key not in known:
-        names = ", ".join(entry["name"] for entry in _index())
-        shared = ", ".join(k for k in known if k.startswith(f"{SHARED}/"))
+        names = ", ".join(entry["name"] for entry in library.index())
+        shared = ", ".join(sorted(k for k in known if k.startswith(f"{SHARED}/")))
         raise ValidationError(
             f"no skill file {file or name!r}. Skills: {names}. Shared files: {shared}."
         )
-    text = known[key].read_text(encoding="utf-8").replace("\r\n", "\n")
+    text = library.text(key).replace("\r\n", "\n")
     links = _links(key, text, known)
     footer = f"\n\n---\n[{key}]"
     if links:

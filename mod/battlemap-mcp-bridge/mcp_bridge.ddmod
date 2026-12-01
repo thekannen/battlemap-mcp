@@ -1,9 +1,9 @@
 {
 	"name": "Battlemap MCP Bridge",
 	"unique_id": "thekannen.MCPBridge",
-	"version": "1.4.3",
+	"version": "1.5.0",
 	"author": "thekannen",
-	"description": "Exposes a localhost TCP/JSON bridge so an external MCP server can drive the open map.",
+	"description": "Exposes a localhost TCP/JSON bridge so an external MCP server can drive the open map. Official releases: https://github.com/thekannen/battlemap-mcp",
 	"dd_version": "1.2.0.1",
 	"dependencies": []
 }

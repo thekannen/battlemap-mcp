@@ -25,11 +25,6 @@ def test_set_grid_sends_visible(sent):
     assert sent == [("set_grid", {"visible": False})]
 
 
-def test_set_grid_docstring_says_it_is_not_saved():
-    doc = server.set_grid.__doc__ or ""
-    assert "View menu" in doc and "not saved" in doc
-
-
 @pytest.mark.parametrize("bad", ["no", 0, None])
 def test_set_grid_rejects_non_bool(sent, bad):
     with pytest.raises(ValidationError):

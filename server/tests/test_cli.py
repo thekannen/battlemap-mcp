@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+OFFICIAL = "Battlemap MCP - official project: https://github.com/thekannen/battlemap-mcp"
+
 
 @pytest.fixture(autouse=True)
 def isolate_client_side_effects(monkeypatch, tmp_path):
@@ -638,7 +640,23 @@ def test_version_is_available_offline(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["--version"])
     assert exc.value.code == 0
-    assert __version__ in capsys.readouterr().out
+    assert capsys.readouterr().out.splitlines() == [
+        f"battlemap-mcp {__version__}",
+        OFFICIAL,
+    ]
+
+
+@pytest.mark.parametrize("flags", [[], ["--brief"], ["--live"], ["--live", "--brief"]])
+def test_doctor_names_the_official_project_once(monkeypatch, tmp_path, capsys, flags):
+    from battlemap_mcp import cli, installer
+
+    monkeypatch.setattr(
+        installer,
+        "live_bridge_identity",
+        lambda: installer.LiveIdentity("unavailable", "test identity"),
+    )
+    cli.main(["doctor", "--mods-dir", str(tmp_path / "mods"), *flags])
+    assert capsys.readouterr().out.splitlines().count(OFFICIAL) == 1
 
 
 def test_denied_install_preflight_happens_before_confirmation(monkeypatch, tmp_path, capsys):
@@ -674,6 +692,33 @@ def test_setup_noninteractive_requires_yes(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.sys.stdin, "isatty", lambda: False)
     assert cli.main(["setup", "--client", "codex"]) == 2
     assert not (tmp_path / "codex").exists()
+
+
+def test_stdin_on_the_null_device_is_not_a_terminal(monkeypatch):
+    # Windows reports isatty() true for NUL, so a program that started the
+    # companion with stdin=DEVNULL passed for a person at a terminal.
+    import os
+
+    from battlemap_mcp import cli
+
+    with open(os.devnull) as null:
+        monkeypatch.setattr(cli.sys, "stdin", null)
+        assert cli._stdin_is_terminal() is False
+
+
+def test_update_with_the_panel_off_and_stdin_on_the_null_device_is_refused(monkeypatch, capsys):
+    import os
+
+    from battlemap_mcp import cli
+
+    monkeypatch.setattr(cli.updates, "disabled_by", lambda: "panel")
+    monkeypatch.setattr(
+        cli.companion_update, "update_typed", lambda **_: pytest.fail("checked for an update")
+    )
+    with open(os.devnull) as null:
+        monkeypatch.setattr(cli.sys, "stdin", null)
+        assert cli.main(["update", "--yes"]) == 2
+    assert "Nothing was checked or downloaded" in capsys.readouterr().err
 
 
 def test_setup_preserves_local_skills_and_force_backs_them_up(monkeypatch, tmp_path):
@@ -767,7 +812,6 @@ def opencode_home(monkeypatch, tmp_path):
 
 
 def test_opencode_setup_installs_skills_and_registers(monkeypatch, tmp_path, capsys):
-    """Runtime behavior and validation."""
     from battlemap_mcp import cli
     from battlemap_mcp.client_config import ClientRegistrationResult
 
@@ -872,3 +916,23 @@ def test_an_opencode_2_entry_is_recognised_too(monkeypatch, tmp_path, capsys):
     args = ["setup", "--client", "opencode", "--server-executable", str(launcher), "--yes"]
     assert cli.main(args) == 1
     assert "/old/one" in capsys.readouterr().out
+
+
+def test_uninstall_of_a_linked_bridge_explains_instead_of_crashing(tmp_path, capsys):
+    """The CLI used to print a traceback for a linked bridge folder."""
+    from battlemap_mcp import cli
+
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    mods_dir = tmp_path / "mods"
+    mods_dir.mkdir()
+    try:
+        (mods_dir / "battlemap-mcp-bridge").symlink_to(checkout, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink creation requires Developer Mode")
+        raise
+
+    assert cli.main(["uninstall", "--mods-dir", str(mods_dir), "--yes"]) == 1
+    assert "is a link" in capsys.readouterr().err
+    assert (mods_dir / "battlemap-mcp-bridge").is_symlink()

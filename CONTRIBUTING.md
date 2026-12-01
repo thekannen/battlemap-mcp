@@ -9,16 +9,13 @@ Use Python 3.11 or newer. From the repository root, in an activated virtual envi
 ```text
 python -m pip install -e "./server[dev]"
 python server/tools/gate.py
-python tools/release.py check
-python -m ruff check tools/release.py tools/collect_release.py
-python -m ruff format --check tools/release.py tools/collect_release.py
 ```
 
-The gate runs formatting, lint, types, tests, bridge checks, and skill checks. Its `--quick` option is useful during iteration but does not replace the full gate. CI also checks Python 3.11 and 3.12 on Windows, macOS, and Linux.
+The gate runs release-version, formatting, lint, types, tests, bridge, skill and agent-guide checks; CI runs exactly the gate. Its `--quick` option is useful during iteration but does not replace the full gate. CI also checks Python 3.11 and 3.12 on Windows, macOS, and Linux.
 
 ## Live testing
 
-Offline tests cannot establish editor compatibility. Use a separate Dungeondraft instance and a disposable map you own. Read each live check's `--help` before running it; the map-name guard must identify that scratch map. The available runners are `server/tools/uat.py`, `server/tools/verify_live.py`, and `server/tools/verify_transport.py`.
+Offline tests cannot establish editor compatibility. Live acceptance runs in the maintainer's environment before each release, but you can check your own change: use a separate Dungeondraft instance and a scratch map you own, never a map with real work in it. `server/tools/verify_transport.py` checks the bridge's authenticated transport; read its `--help` before running it.
 
 After a bridge change, restart the disposable editor, check authenticated `ping` identity and protocol, then confirm `get_status` reports the intended map. Review screenshots and saved/reopened results where the change affects appearance or persistence. Report the exact OS, package, client, editor version, and checks performed. Do not describe a platform as accepted based on another platform's results.
 

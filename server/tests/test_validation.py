@@ -89,7 +89,6 @@ def test_positive_rejects_zero_with_greater_than_message():
 
 @pytest.mark.parametrize("value", ["#ffffff\n", "#ffffff\r", "#ffffff\n\n"])
 def test_hex_color_rejects_trailing_newline(value):
-    """Runtime behavior and validation."""
     with pytest.raises(ValidationError, match="color"):
         require_hex_color(value, "color")
 
@@ -246,3 +245,94 @@ def test_pattern_rejects_layers_that_cannot_persist(z, monkeypatch):
     )
     with pytest.raises(ValidationError, match="z"):
         server.place_pattern(asset="floor.png", category="Simple Tiles", rect=[0, 0, 256, 256], z=z)
+
+
+@pytest.fixture
+def sent(monkeypatch):
+    calls: list[tuple[str, dict]] = []
+
+    def request(command, **params):
+        calls.append((command, params))
+        return {"map_open": True}
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"points": [[0, 0]]},
+        {"points": [[0, 0], [1]]},
+        {"points": [[0, 0], [float("nan"), 1]]},
+        {"points": [[0, 0], [1, 1]], "slot": 8},
+        {"points": [[0, 0], [1, 1]], "slot": -1},
+    ],
+)
+def test_paint_path_refuses_bad_points_and_slots_before_the_bridge(sent, kwargs):
+    with pytest.raises(ValidationError):
+        server.paint_path(**kwargs)
+    assert sent == []
+
+
+def test_paint_path_sends_an_asset_only_when_given(sent):
+    server.paint_path([[0, 0], [1, 1]], slot=7)
+    server.paint_path([[0, 0], [1, 1]], asset="res://a.png")
+    assert "asset" not in sent[0][1] and sent[0][1]["slot"] == 7
+    assert sent[1][1]["asset"] == "res://a.png"
+
+
+def test_repair_terrain_needs_an_open_map(monkeypatch):
+    calls: list[str] = []
+
+    def request(command, **params):
+        calls.append(command)
+        return {"map_open": False}
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    with pytest.raises(ValidationError, match="no map open"):
+        server.repair_terrain(force=True)
+    assert calls == ["get_status"]
+
+
+def test_repair_terrain_forwards_force(sent):
+    server.repair_terrain()
+    assert sent[-1] == ("repair_terrain", {"force": False})
+
+
+@pytest.mark.parametrize("tool", [server.add_floor, server.add_water])
+def test_a_floor_or_water_outline_sends_only_the_shape_given(sent, tool):
+    triangle = [[0, 0], [1, 0], [1, 1]]
+    tool(rect=[0, 0, 2, 2])
+    tool(points=triangle, invert=True)
+    assert [params for _, params in sent] == [
+        {"invert": False, "rect": [0, 0, 2, 2]},
+        {"invert": True, "points": triangle},
+    ]
+    for bad in ({}, {"rect": [0, 0, 2, 2], "points": triangle}, {"points": triangle[:2]}):
+        with pytest.raises(ValidationError):
+            tool(**bad)
+    assert len(sent) == 2
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda ids: server.delete_elements(ids),
+        lambda ids: server.set_soft_shadow(ids),
+        lambda ids: server.set_animated_door(ids, enabled=True),
+    ],
+    ids=["delete_elements", "set_soft_shadow", "set_animated_door"],
+)
+@pytest.mark.parametrize("ids", [[], [1] * 101, [-1], [True], [1.5]])
+def test_every_id_batch_refuses_the_same_lists(sent, call, ids):
+    with pytest.raises(ValidationError, match="ids"):
+        call(ids)
+    assert sent == []
+
+
+@pytest.mark.parametrize("color", ["", "#fff", "red", "#ffffff\n"])
+def test_a_shadow_colour_must_be_six_hex_digits(sent, color):
+    with pytest.raises(ValidationError, match="color must be"):
+        server.set_soft_shadow([1], color=color)
+    assert sent == []

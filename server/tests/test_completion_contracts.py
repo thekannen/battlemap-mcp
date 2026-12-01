@@ -27,7 +27,7 @@ def fast_clock(monkeypatch):
     """Run the wait loops without spending their timeout in real seconds."""
     clock = itertools.count(0.0, 5.0)
     monkeypatch.setattr(server.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(server.time, "time", lambda: next(clock))
+    monkeypatch.setattr(server.time, "monotonic", lambda: next(clock))
 
 
 def status(saves_seen=0, in_flight=False, last_saved="", tracked=True, **extra):
@@ -196,7 +196,7 @@ def test_a_never_saved_map_is_not_mistaken_for_a_file(fast_clock):
     assert server._same_map_file(SAVED, SAVED) is True
 
 
-# Measured while building UAT fixtures (2026-09-20): during a map load the
+# Measured while building live test fixtures (2026-09-20): during a map load the
 # outgoing bridge instance still answers, reporting the NEW map_file with the OLD
 # map's counts. open_map returned `walls: 7` for a blank map.
 STALE = {
@@ -249,3 +249,34 @@ def test_an_older_bridge_falls_back_to_rejecting_readings_with_history(bridge, f
     ]
 
     assert server.open_map(SAVED)["counts"] == {"walls": 0}
+
+
+# --- The waits are timed on a clock that cannot be stepped ----------------------
+
+
+@pytest.fixture
+def stepped_wall_clock(monkeypatch):
+    """The wall clock jumps an hour on every read (an NTP step, or a laptop
+    waking); the monotonic clock moves only as far as the loop sleeps."""
+    now = [0.0]
+    wall = itertools.count(0.0, 3600.0)
+    monkeypatch.setattr(server.time, "time", lambda: next(wall))
+    monkeypatch.setattr(server.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(server.time, "sleep", lambda delay: now.__setitem__(0, now[0] + delay))
+
+
+def test_a_wall_clock_step_does_not_end_a_save_wait(monkeypatch, stepped_wall_clock):
+    replies = iter(
+        [status(in_flight=True), status(in_flight=True), status(saves_seen=1, last_saved=SAVED)]
+    )
+    monkeypatch.setattr(server.bridge, "request", lambda cmd, **p: next(replies))
+    state = server._wait_for_save(expected_path=SAVED, saves_before=0, timeout=30)
+    assert state["completed"] is True
+
+
+def test_a_wall_clock_step_does_not_end_a_map_wait(monkeypatch, stepped_wall_clock):
+    old = {"map_open": True, "map_file": "/maps/old.dungeondraft_map", "bridge_instance": 1}
+    new = {"map_open": True, "map_file": SAVED, "bridge_instance": 2}
+    replies = iter([old, old, new])
+    monkeypatch.setattr(server.bridge, "request", lambda cmd, **p: next(replies))
+    assert server._wait_for_map(SAVED, timeout=30, previous=old)["opened"] is True

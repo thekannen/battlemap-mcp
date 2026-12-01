@@ -1,6 +1,8 @@
-"""Runtime behavior and validation."""
-
+import errno
 import json
+import os
+import shutil
+import stat
 
 import pytest
 
@@ -146,7 +148,6 @@ def test_merge_manifest_does_not_duplicate_a_pack_already_present():
 
 
 def test_prepare_map_file_refuses_to_write_onto_its_source(tmp_path):
-    """Runtime behavior and validation."""
     from battlemap_mcp.asset_packs import prepare_map_file
 
     source = tmp_path / "inn.dungeondraft_map"
@@ -188,7 +189,6 @@ def _saving(**fields):
 
 
 def test_wait_for_save_refuses_a_stale_save(monkeypatch):
-    """Runtime behavior and validation."""
     import pytest as _pytest
 
     from battlemap_mcp import server
@@ -242,7 +242,6 @@ def test_wait_for_save_reports_a_save_that_died_after_another_save(monkeypatch):
 
 
 def test_wait_for_save_is_not_satisfied_by_an_autosave(monkeypatch):
-    """Runtime behavior and validation."""
     import pytest as _pytest
 
     from battlemap_mcp import server
@@ -290,7 +289,6 @@ def test_wait_for_save_accepts_the_file_it_asked_for(monkeypatch):
 
 
 def test_an_unsaved_map_reports_no_path_rather_than_the_string_Null(monkeypatch):
-    """Runtime behavior and validation."""
     from battlemap_mcp.server import map_file_path
 
     assert map_file_path({"map_file": "Null"}) == ""
@@ -341,9 +339,6 @@ def test_prepare_map_file_never_replaces_an_existing_destination(tmp_path):
 
 
 def test_prepare_map_file_copies_the_sources_permissions(tmp_path):
-    import os
-    import stat
-
     from battlemap_mcp.asset_packs import prepare_map_file
 
     if os.name == "nt":
@@ -355,3 +350,202 @@ def test_prepare_map_file_copies_the_sources_permissions(tmp_path):
     prepare_map_file(source, destination, [{"id": "packB"}])
     # mkstemp alone would leave 0600 and lock other users out of a shared map
     assert stat.S_IMODE(destination.stat().st_mode) == 0o644
+
+
+# --- Byte fidelity --------------------------------------------------
+# The docstring promised every byte but the manifest survives; the code
+# re-serialised the whole map, turning an emoji into a surrogate-pair escape
+# (which Godot 3.4's JSON reader does not recombine), CRLF into LF and 1.10
+# into 1.1.
+
+SOURCE_TEXT = (
+    '{\r\n\t"header": {\r\n\t\t"creation_build": "1.2.0.1",\r\n'
+    '\t\t"asset_manifest": [ { "id": "packA", "name": "Pack A 😀" } ],\r\n'
+    '\t\t"editor_state": {}\r\n\t},\r\n'
+    '\t"world": { "width": 1.10, "label": "Café 😀 \\u00e9", "big": 12345678901234567890 }\r\n}'
+)
+
+
+def _prepare(tmp_path, text, adding):
+    source = tmp_path / "source.dungeondraft_map"
+    source.write_bytes(text.encode("utf-8"))
+    out = tmp_path / "out.dungeondraft_map"
+    prepare_map_file(source, out, adding)
+    return out.read_bytes().decode("utf-8")
+
+
+def test_only_the_manifest_bytes_change(tmp_path):
+    out = _prepare(tmp_path, SOURCE_TEXT, [{"id": "packB", "name": "Pack B ✓"}])
+    start = SOURCE_TEXT.index("[ {")
+    end = SOURCE_TEXT.index("} ]") + 3
+    assert out.startswith(SOURCE_TEXT[:start])
+    assert out.endswith(SOURCE_TEXT[end:])
+    manifest = json.loads(out)["header"]["asset_manifest"]
+    assert [e["id"] for e in manifest] == ["packA", "packB"]
+    assert manifest[0]["name"] == "Pack A 😀"
+    assert "\\ud83d" not in out, "an emoji was escaped as a surrogate pair"
+
+
+def test_a_header_without_a_manifest_gets_one(tmp_path):
+    text = '{"header": {"creation_build": "1.2"}, "world": {"label": "😀"}}'
+    out = _prepare(tmp_path, text, [{"id": "packB"}])
+    data = json.loads(out)
+    assert data["header"]["asset_manifest"] == [{"id": "packB"}]
+    assert data["header"]["creation_build"] == "1.2"
+    assert out.endswith(', "world": {"label": "😀"}}')
+
+
+def test_an_empty_header_gets_a_manifest(tmp_path):
+    out = _prepare(tmp_path, '{"header": {}, "world": {}}', [{"id": "packB"}])
+    assert json.loads(out)["header"] == {"asset_manifest": [{"id": "packB"}]}
+
+
+def test_the_last_duplicate_header_key_is_the_one_edited(tmp_path):
+    """json.loads keeps the last of duplicate keys, so the edit must too."""
+    text = '{"header": {"asset_manifest": [], "asset_manifest": [{"id": "packA"}]}, "world": {}}'
+    out = _prepare(tmp_path, text, [{"id": "packB"}])
+    ids = [e["id"] for e in json.loads(out)["header"]["asset_manifest"]]
+    assert ids == ["packA", "packB"]
+    assert out.startswith('{"header": {"asset_manifest": [], "asset_manifest": [')
+
+
+def test_brackets_and_escapes_inside_strings_do_not_end_a_value(tmp_path):
+    text = (
+        '{"world": {"label": "]} \\" [{", "rows": [[1, {"x": "}"}], []]}, '
+        '"header": {"asset_manifest": []}}'
+    )
+    out = _prepare(tmp_path, text, [{"id": "packB"}])
+    assert out == text.replace('"asset_manifest": []', '"asset_manifest": [{"id": "packB"}]')
+
+
+# --- Publishing without hard links --------------------------------------------
+# exFAT and some network shares refuse os.link, which prepare_map_with_packs
+# published with.
+
+
+@pytest.fixture
+def no_hard_links(monkeypatch):
+    if os.name == "nt":
+        pytest.skip("Windows publishes by rename")
+
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", refuse)
+
+
+def _source_and_destination(tmp_path):
+    source = tmp_path / "inn.dungeondraft_map"
+    source.write_text(json.dumps(a_map()))
+    source.chmod(0o644)
+    return source, tmp_path / "copy.dungeondraft_map"
+
+
+def test_a_prepared_map_is_written_where_hard_links_are_unsupported(tmp_path, no_hard_links):
+    source, destination = _source_and_destination(tmp_path)
+
+    prepare_map_file(source, destination, [{"id": "packB"}])
+
+    assert json.loads(destination.read_text())["header"]["asset_manifest"] == [{"id": "packB"}]
+    # the source's permissions, as the hard-linked copy has
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o644
+    assert sorted(p.name for p in tmp_path.iterdir()) == [destination.name, source.name]
+
+
+def test_without_hard_links_a_late_destination_is_still_not_replaced(tmp_path, no_hard_links):
+    source, destination = _source_and_destination(tmp_path)
+    destination.write_text("appeared after the check")
+
+    with pytest.raises(ValueError, match="already exists"):
+        prepare_map_file(source, destination, [{"id": "packB"}])
+    assert destination.read_text() == "appeared after the check"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [destination.name, source.name]
+
+
+@pytest.mark.parametrize("failing", ["copyfileobj", "fsync"])
+def test_a_publish_that_fails_part_way_leaves_nothing(
+    tmp_path, monkeypatch, no_hard_links, failing
+):
+    source, destination = _source_and_destination(tmp_path)
+    real_fsync = os.fsync
+
+    def broken_copy(data, handle, *args, **kwargs):
+        handle.write(b"half")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    def broken_fsync(fd):
+        if destination.exists():  # only the fsync of the published copy
+            raise OSError(errno.EIO, "Input/output error")
+        real_fsync(fd)
+
+    if failing == "copyfileobj":
+        monkeypatch.setattr(shutil, "copyfileobj", broken_copy)
+    else:
+        monkeypatch.setattr(os, "fsync", broken_fsync)
+
+    with pytest.raises(OSError):
+        prepare_map_file(source, destination, [{"id": "packB"}])
+    assert [p.name for p in tmp_path.iterdir()] == [source.name]
+
+
+def test_preparing_onto_the_open_map_does_not_promise_the_original_is_untouched(
+    monkeypatch, tmp_path
+):
+    """prepare_map_with_packs saves the open map to its own file before copying.
+
+    Refusing a name that IS the open map used to say the tool "leaves the
+    original untouched", which a caller would read as "my file is not
+    written". It is: the session's state is saved over it first.
+    """
+    import pytest
+
+    from battlemap_mcp import server
+    from battlemap_mcp.errors import ValidationError
+
+    open_map = tmp_path / "town.dungeondraft_map"
+    open_map.write_text("{}", encoding="utf-8")
+    replies = {
+        "list_asset_packs": {"installed": [{"id": "Qz7Lm2Pa", "name": "Frozen Coast"}]},
+        "get_status": {"map_open": True, "map_file": str(open_map)},
+        "get_save_directory": {"effective": str(tmp_path)},
+    }
+
+    def request(command, **params):
+        assert command in replies, f"must not reach {command}"
+        return replies[command]
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    with pytest.raises(ValidationError) as excinfo:
+        server.prepare_map_with_packs("town", packs=["Qz7Lm2Pa"])
+    message = str(excinfo.value)
+    assert "untouched" not in message
+    assert "saves the open map" in message
+
+
+def test_a_map_whose_label_holds_a_raw_control_character_is_prepared(tmp_path):
+    # Godot escapes \n and \t but writes other control characters raw, which
+    # strict JSON refuses: a label Dungeondraft saved this way stopped
+    # prepare_map_with_packs with a bare JSONDecodeError (measured on Windows).
+    data = a_map()
+    data["world"]["levels"]["0"]["texts"] = [{"text": "a\x01b"}]
+    source = tmp_path / "labels.dungeondraft_map"
+    source.write_bytes(json.dumps(data).replace("\\u0001", "\x01").encode("utf-8"))
+    assert b"a\x01b" in source.read_bytes()
+    out = tmp_path / "with-packs.dungeondraft_map"
+
+    report = prepare_map_file(source, out, build_manifest(INSTALLED))
+
+    assert report["packs_after"] == 2
+    assert b"a\x01b" in out.read_bytes()  # the label is carried across byte for byte
+
+
+def test_a_map_whose_label_holds_godots_vertical_tab_escape_is_prepared(tmp_path):
+    data = a_map()
+    data["world"]["levels"]["0"]["texts"] = [{"text": "a\x0bb"}]
+    source = tmp_path / "labels.dungeondraft_map"
+    source.write_bytes(json.dumps(data).replace("\\u000b", "\\v").encode("utf-8"))
+    assert b"a\\vb" in source.read_bytes()
+    out = tmp_path / "with-packs.dungeondraft_map"
+
+    assert prepare_map_file(source, out, build_manifest(INSTALLED))["packs_after"] == 2
+    assert b"a\\vb" in out.read_bytes()

@@ -8,15 +8,15 @@ From the checkout root:
 
 ```text
 uv build --wheel ./server --out-dir ./dist
-uv tool install --python 3.11 --force --reinstall ./dist/battlemap_mcp-1.2.0-py3-none-any.whl
+uv tool install --python 3.11 --force --reinstall ./dist/battlemap_mcp-1.5.0-py3-none-any.whl
 uv tool update-shell
 ```
 
 Use the wheel filename actually produced. If uv cannot provision Python, resolve
 its reported error first; `uv python install 3.11` explicitly installs the requested
 version. Reopen your shell/application after a PATH change. The release companion
-avoids these prerequisites. A source install takes the newest `mcp` 2.x; release
-builds pin the exact SDK version they ship.
+avoids these prerequisites. A source install takes the newest `mcp` 2.2 release;
+release builds pin the exact SDK version they ship.
 
 With Dungeondraft closed and a writable mods folder configured, either extract
 the release mod ZIP and run `battlemap-mcp setup --client codex`, or use the
@@ -36,9 +36,14 @@ active discovery folders. It checks destination access before asking for
 confirmation, though permissions can still change between preview and writing.
 It neither silently selects another directory nor changes Dungeondraft ACLs.
 
-Use a persistent tool launcher, not a disposable `uvx` cache environment. For
+To install a published release rather than a checkout, see the
+[PyPI page](https://pypi.org/project/battlemap-mcp/).
+
+`setup` needs a persistent tool launcher, not a disposable `uvx` cache environment. For
 updates, pull the intended revision, rebuild/reinstall its wheel, then replace
 the matching mod before restarting Dungeondraft and reconnecting the MCP client.
-Nothing automatically updates during normal startup.
+A source install never updates itself, though like any install it checks GitHub
+once a day for a newer release and newer map-making procedures (see
+[privacy](PRIVACY.md)).
 
 See [Building and releasing packages](releases.md) for versioning and Actions.

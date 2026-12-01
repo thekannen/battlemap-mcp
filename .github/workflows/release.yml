@@ -41,8 +41,12 @@ jobs:
             python tools/release.py check
           fi
           python -c 'import os,tomllib; v=tomllib.load(open("server/pyproject.toml","rb"))["project"]["version"]; open(os.environ["GITHUB_OUTPUT"],"a").write(f"version={v}\n")'
+      # The gate tests the runtime versions a release ships. Without hashes:
+      # pip cannot hash-check an editable install or the unlisted dev tools.
       - name: Install test dependencies
-        run: python -m pip install -e './server[dev]'
+        run: |
+          python tools/release.py version-constraints --out "$RUNNER_TEMP/runtime-versions.txt"
+          python -m pip install -c "$RUNNER_TEMP/runtime-versions.txt" -e './server[dev]'
       - name: Offline gate
         run: python server/tools/gate.py
       - name: Release tooling checks
@@ -103,6 +107,20 @@ jobs:
           executable, = (p for p in target.rglob(name) if p.is_file())
           subprocess.run([sys.executable, 'tools/release.py', 'smoke', str(executable)], check=True)
           PY
+      # The build already extracted the .deb and smoke-tested it. This runner
+      # is a throwaway, so also install it with apt and remove it again.
+      - name: Install and remove the Debian package
+        if: matrix.platform == 'linux-x64'
+        env:
+          PACKAGE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          package="./dist/release/battlemap-mcp_${PACKAGE_VERSION}_amd64.deb"
+          sudo apt-get install -y "$package"
+          battlemap-mcp --version
+          sudo apt-get remove -y battlemap-mcp
+          for path in /opt/battlemap-mcp /usr/bin/battlemap-mcp /usr/share/doc/battlemap-mcp; do
+            if [ -e "$path" ] || [ -L "$path" ]; then echo "::error::left behind: $path"; exit 1; fi
+          done
       # The freshly built launcher, whether or not it shipped: a new
       # generation is published from this. See docs/releases.md.
       - if: runner.os == 'Windows'
@@ -183,7 +201,110 @@ jobs:
           install the battlemap-mcp plugin in Claude Code ([how](https://knownframe.com/battlemap-mcp/docs/install-from-claude/)).
           See [CHANGELOG.md](https://github.com/thekannen/battlemap-mcp/blob/main/CHANGELOG.md) for what changed.
 
+          On Debian or Ubuntu (64-bit Intel/AMD), the `.deb` can replace the Linux
+          companion: `sudo apt install ./battlemap-mcp_<version>_amd64.deb`, then,
+          as yourself, `battlemap-mcp install` (with Dungeondraft closed) and
+          `battlemap-mcp setup --client claude-code` (or `codex`, `opencode`).
+          Check with `battlemap-mcp doctor --live --brief`. It does not update itself.
+
+          With Python tools, the server is also on PyPI: `uvx battlemap-mcp`, or
+          `uv tool install battlemap-mcp`. It appears there shortly after this
+          release.
+
           SHA256SUMS covers every download. The Windows companion is unsigned;
           the macOS companions, including those in the `.mcpb`, are signed and notarized.
+          `release-manifest.json` lists every file with its checksum and is signed
+          with the project's offline key; a companion checks it before it installs
+          an update, and only after you agree to the update.
           NOTES
           gh release create "$RELEASE_TAG" release/* --repo "$GH_REPO" --verify-tag --draft --title "$RELEASE_TAG" --notes-file notes.md
+
+  # The owner signs the release manifest offline and uploads it with its
+  # signature; nothing here sees a key. This checks the signature against the
+  # public keys built into this commit, with the companion's own verifier, and
+  # that the Python packages and checksums are the files it lists.
+  signed:
+    needs: [validate, draft]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'thekannen/battlemap-mcp'
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    outputs:
+      manifest: ${{ steps.verify.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+      - name: Install the verifier's dependency, at the version a release ships
+        run: |
+          python tools/release.py version-constraints --out "$RUNNER_TEMP/runtime-versions.txt"
+          python -m pip install -c "$RUNNER_TEMP/runtime-versions.txt" cryptography
+      - name: Verify the signed release manifest
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          PACKAGE_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          test "$GH_REPO" = "thekannen/battlemap-mcp"
+          if [ "$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft --jq .isDraft)" != false ]; then
+            echo "::error::publish the GitHub release first, then re-run this job"
+            exit 1
+          fi
+          wheel="battlemap_mcp-$PACKAGE_VERSION-py3-none-any.whl"
+          sdist="battlemap_mcp-$PACKAGE_VERSION.tar.gz"
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir "$RUNNER_TEMP/signed" --pattern release-manifest.json --pattern release-manifest.json.sig --pattern "$wheel" --pattern "$sdist" --pattern SHA256SUMS
+          python tools/release.py verify-signed "$RUNNER_TEMP/signed" --tag "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+  # PyPI never takes a version twice, so this runs last and publishes only what
+  # a published GitHub release already holds: the exact scanned and tested
+  # files. On the tag push the release is still a draft, so `signed` fails and
+  # this job is skipped. Once the release is published, re-run the failed jobs
+  # and approve the `pypi` environment. It signs in by trusted publishing, so
+  # no token is stored. See docs/releases.md.
+  pypi:
+    needs: [validate, draft, signed]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'thekannen/battlemap-mcp'
+    runs-on: ubuntu-22.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/battlemap-mcp/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Take the Python packages from the published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          PACKAGE_VERSION: ${{ needs.validate.outputs.version }}
+          SIGNED_MANIFEST: ${{ needs.signed.outputs.manifest }}
+        run: |
+          test "$GH_REPO" = "thekannen/battlemap-mcp"
+          if [ "$(gh release view "$RELEASE_TAG" --repo "$GH_REPO" --json isDraft --jq .isDraft)" != false ]; then
+            echo "::error::publish the GitHub release first, then re-run this job"
+            exit 1
+          fi
+          wheel="battlemap_mcp-$PACKAGE_VERSION-py3-none-any.whl"
+          sdist="battlemap_mcp-$PACKAGE_VERSION.tar.gz"
+          gh release download "$RELEASE_TAG" --repo "$GH_REPO" --dir assets --pattern "$wheel" --pattern "$sdist" --pattern SHA256SUMS --pattern release-manifest.json
+          # The very manifest the signed job verified, not one swapped since.
+          test -n "$SIGNED_MANIFEST"
+          (cd assets && sha256sum --check --strict - <<<"$SIGNED_MANIFEST  release-manifest.json")
+          for name in "$wheel" "$sdist"; do
+            # Its own step: a missing line must fail, not leave nothing to check.
+            line="$(grep -F "  $name" assets/SHA256SUMS)"
+            (cd assets && sha256sum --check --strict - <<<"$line")
+            # And listed with that hash in the verified manifest.
+            grep -Fq "\"name\":\"$name\",\"sha256\":\"${line%%  *}\"" assets/release-manifest.json
+          done
+          mkdir dist
+          mv "assets/$wheel" "assets/$sdist" dist/
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist

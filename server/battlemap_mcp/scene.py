@@ -22,12 +22,13 @@ from __future__ import annotations
 import math
 import re
 
-from .floorplan import CELL_WOXELS, structure_cells
+from .floorplan import CELL_WOXELS, edge_cell, structure_cells
+from .geometry import WOXELS_PER_TILE
 
 # How close an emitter has to be for a light to count as coming from it. One
 # tile: a light is meant to sit ON its source, and anything further apart is
 # worth a second look even when it turns out to be deliberate.
-DEFAULT_EMITTER_REACH = 256.0
+DEFAULT_EMITTER_REACH = float(WOXELS_PER_TILE)
 
 NEW_MAP_TERRAIN = frozenset({"res://textures/terrain/terrain_limestone.png"})
 
@@ -92,21 +93,31 @@ def is_emitter(asset: str) -> bool:
     return any(token.startswith(stem) for token in tokens for stem in EMITTER_STEMS)
 
 
+def _slot_values(point: object, count: int) -> list[float]:
+    """A sample's first `count` weights, padded with zeros."""
+    values = [float(v) for v in list(point)[:count]] if isinstance(point, list | tuple) else []
+    return values + [0.0] * (count - len(values))
+
+
 def find_bare_ground(
     map_size_woxels: tuple[float, float],
     weights: list[list[list[float]]],
     walls: list[dict],
     *,
     slots: list[str] | None = None,
+    weights2: list[list[list[float]]] | None = None,
     cell: int = CELL_WOXELS,
     max_points: int = 12,
 ) -> dict:
     """Report open ground still covered by the new-map default terrain.
 
     `weights` is get_terrain's grid, row-major from the map's top-left, each
-    point [slot0, slot1, slot2, slot3]. `slots` is get_terrain's texture for
-    each of those four slots. Without it nothing can be judged: the weights say
-    how much of each slot is present, not what the slot is.
+    point [slot0, slot1, slot2, slot3]. `weights2` is get_terrain's grid of the
+    same shape for slots 4-7, empty or None when the bridge reports none: all
+    eight weights are one blend, so ground painted in slot 4 reads [0, 0, 0, 0]
+    in `weights` alone. `slots` is get_terrain's texture for each slot. Without
+    it nothing can be judged: the weights say how much of each slot is present,
+    not what the slot is.
 
     Cells occupied or enclosed by walls are skipped. An interior is floored
     with patterns, not terrain, and would read as bare on a finished map.
@@ -140,11 +151,13 @@ def find_bare_ground(
             ),
         }
 
-    textures = [str(s or "") for s in list(slots)[:4]]
-    textures += [""] * (4 - len(textures))
+    # Slots 4-7 weigh nothing unless the bridge sent a grid of the same shape.
+    second = weights2 if weights2 and len(weights2) == rows else None
+    textures = [str(s or "") for s in list(slots)[:8]]
+    textures += [""] * (8 - len(textures))
     chosen = [bool(t) and t not in NEW_MAP_TERRAIN for t in textures]
 
-    inside, _, _ = structure_cells(map_size_woxels, walls, cell=cell)
+    inside, grid_columns, grid_rows = structure_cells(map_size_woxels, walls, cell=cell)
     width, height = float(map_size_woxels[0]), float(map_size_woxels[1])
 
     sampled = 0
@@ -154,11 +167,15 @@ def find_bare_ground(
         for i, point in enumerate(row):
             wx = width * (i / (columns - 1))
             wy = height * (j / (rows - 1))
-            if (int(wx // cell), int(wy // cell)) in inside:
+            # The last sample sits ON the far edge, one past the grid: read it
+            # from the edge cell, or a room on that edge never covers it.
+            position = (edge_cell(wx, cell, grid_columns), edge_cell(wy, cell, grid_rows))
+            if position in inside:
                 continue
             sampled += 1
-            values = [float(v) for v in list(point)[:4]] + [0.0] * max(0, 4 - len(point))
-            top = max(range(4), key=lambda s: values[s])
+            extra = second[j][i] if second is not None and i < len(second[j]) else []
+            values = _slot_values(point, 4) + _slot_values(extra, 4)
+            top = max(range(8), key=lambda s: values[s])
             name = textures[top].rsplit("/", 1)[-1] or f"slot {top} (no texture)"
             dominant[name] = dominant.get(name, 0) + 1
             if sum(v for v, keep in zip(values, chosen, strict=True) if keep) <= PAINTED_EPSILON:

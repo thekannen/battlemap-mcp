@@ -32,7 +32,7 @@ def harden(path):
         for before, after in replacements:
             args = [arg.replace(json.loads(before), json.loads(after)) for arg in args]
     command = '"/bin/sh"' + "".join(' "' + arg + '"' for arg in args)
-    return subprocess.run(["/bin/sh", "-c", command], check=False).returncode
+    return subprocess.run(["/bin/sh", "-c", command], check=False, timeout=60).returncode
 
 
 def test_linux_hardening_makes_public_token_private(tmp_path):

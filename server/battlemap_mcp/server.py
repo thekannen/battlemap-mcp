@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import hashlib
+import inspect
 import io
 import json
 import logging
@@ -22,6 +23,7 @@ import os
 import random
 import re
 import shutil
+import tempfile
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -41,6 +43,7 @@ from . import (
     arrangement,
     client_config,
     colors,
+    companion_update,
     cropping,
     handshake,
     image_import,
@@ -49,20 +52,24 @@ from . import (
     lifecycle,
     mapfile,
     pack_contents,
+    signed_manifest,
+    skill_updates,
     skills,
     snapping,
     timing,
+    update_staging,
     updates,
     user_settings,
     uvtt,
 )
-from .asset_packs import build_manifest, prepare_map_file, unknown_ids
+from .asset_packs import build_manifest, prepare_map_file, publish_new_file, unknown_ids
 from .asset_search import DEFAULT_MIN_SCORE, MATCH_MODES, equivalent_queries, rank_assets
-from .bridge_client import BridgeClient, BridgeUnavailableError, _state_file
+from .bridge_client import MAP_REPLACED_PREFIX, BridgeClient, BridgeUnavailableError, _state_file
 from .errors import (
     BridgeCommandError,
     BridgeProtocolError,
     DungeondraftMCPError,
+    MapReplacedError,
     ValidationError,
 )
 from .floorplan import WOXELS_PER_TILE, analyse, portal_role, vtt_closed
@@ -94,6 +101,7 @@ from .validation import (
     require_points,
     require_positive,
     require_rect,
+    require_storable_payload,
     require_within,
 )
 
@@ -102,13 +110,147 @@ from .validation import (
 # about a second after Generate() returns.
 SETTLE_SECONDS = 2.0
 
-HOST = os.environ.get("DD_BRIDGE_HOST", "127.0.0.1")
-# Left as None unless explicitly set, so BridgeClient reads the port the mod
-# published. Defaulting it to 8787 here silently overrode that discovery: every
-# map load moves the bridge to the next port, and the server kept knocking on
-# an orphaned listener that accepts connections and answers none.
-_PORT_ENV = os.environ.get("DD_BRIDGE_PORT")
-PORT = int(_PORT_ENV) if _PORT_ENV else None
+# Seconds the bridge gets for commands that can outlast the client's 5 s
+# default. Too short reports "may or may not have been executed" for
+# an edit that went on to finish; too long only delays noticing a hung
+# editor. Never re-sent. Each is a round number at least 3x the worst round
+# trip measured, never below 5 s; a command whose worst case stayed under
+# 1.5 s keeps the default.
+#
+# Measured 2026-11-24, macOS, Dungeondraft 1.2.0.1, vanilla (bridge only),
+# at the bridge client, >= 3 runs each, on 35x20 and 128x128 tiles (the
+# vanilla maximum). Worst cases, ms:
+#   set_map_size  80-107 plain; a left/top trim of 128x128: 222-553 bare,
+#                 12,752-23,622 after a Cave generation, 27,000 with 4
+#                 levels, 142 cave walls and 3,600 objects
+#   generate_dungeon  Dungeon 390-780, Cave 11,014-21,589 (128x128)
+#   fill_region   rect over the whole map 2,269; a polygon costs ~0.33 us
+#                 per point per splat pixel: 100 points 10,770, 500 points
+#                 44,466 (unbounded; see below)
+#   rollback_checkpoint  100 steps of 100 objects 2,048; 990 steps 176
+#   scatter_objects  500 coloured 1,882, uncoloured 451
+#   paint_terrain  whole-map brush 1,618 (128x128), 122 (35x20)
+# Under 1.5 s, so left at the default: place_objects (1,000 from a file
+# 1,093; 100 coloured 445), paint_path at the work budget 1,417, dig_cave
+# 865, undo 299, redo 456, delete_elements 152, place_prefab 121,
+# preview_assets (32) 109, import_image (4000x4000 PNG) 257, build_room 71,
+# paint_material 68, fill_terrain 54, repair_terrain 56, clear_caves 63,
+# move_elements (1,000) 139, export_map start 150. Reads on 128x128 with
+# 13,600 objects stayed under 440 (get_composition_snapshot).
+#
+# Measured 2026-11-28, Windows 11, Dungeondraft 1.2.0.1, at the bridge
+# client, 3 runs each. 128x128 vanilla: set_map_size left/top trim
+# 17,862-20,976 (after a Cave and 3 extra levels), generate_dungeon Cave
+# 15,882-21,027, fill_region rect 703 and 2,000-point polygon 804,
+# paint_terrain 845, scatter_objects 500 coloured 1,500, rollback 1,717.
+# 200x200 with the Unofficial Patch 1.7.4, the largest map it allows:
+# set_map_size trim 103,910-142,204, generate_dungeon Cave 41,867-90,878,
+# fill_region rect 1,672 and polygon 1,632, paint_terrain 1,960,
+# scatter_objects coloured 1,634, rollback 2,099. WSL2 Ubuntu 24.04
+# (llvmpipe), 128x128 vanilla: trim 38,655-44,878, Cave 14,586-25,238,
+# fill_region rect 615 and polygon 770, paint_terrain 741, scatter_objects
+# coloured 1,650, rollback 2,323. test_server_followup.py holds every
+# deadline at 3x its worst figure here.
+# Not bounded by these figures: a fill_region polygon has no work budget.
+# macOS took 44 s for 500 points on 2026-11-24; Windows took 1.6 s for
+# 2,000 on 2026-11-28. The difference is unexplained and the macOS figure was not re-run.
+COMMAND_DEADLINES: dict[str, float] = {
+    "fill_region": 30.0,
+    "rollback_checkpoint": 10.0,
+    "scatter_objects": 10.0,
+    # 3x is 4.9 s; 10 s because the brush scales with map area (see above).
+    "paint_terrain": 10.0,
+}
+
+# The two that scale with map area: (floor seconds, seconds per tile), of the
+# larger of the map before and after the command. A fixed deadline big
+# enough for 200x200 made a hung editor take 7.5 minutes to surface on any
+# map. Worst per tile above: trim 3.56 ms (200x200, Windows), Cave 2.27 ms
+# (200x200, Windows), so 3x is 10.7 and 6.8 ms. The floors are the fixed
+# deadlines these replaced, which held on every map up to 128x128 except
+# WSL2's 45 s trim.
+#
+# save_map flushes Better Terrain Tool's masks first, PNG-encoding each dirty
+# layer on the editor's thread (2026-11-30): after a resize, six noisy res-8
+# layers on 128x128 took 3.40 s at worst on macOS, 7.28 s on Windows 11 and
+# 10.74 s on WSL2 (a plain save 0.03 s on macOS). 3x the WSL2 figure is
+# 1.97 ms per tile, rounded up to 2 ms; the floor is the 5 s default.
+AREA_DEADLINES: dict[str, tuple[float, float]] = {
+    "set_map_size": (90.0, 0.011),
+    "generate_dungeon": (70.0, 0.007),
+    "save_map": (5.0, 0.002),
+}
+
+
+def area_deadline(cmd: str, tiles: int) -> float:
+    """Seconds for an AREA_DEADLINES command on a map of `tiles` tiles."""
+    floor, per_tile = AREA_DEADLINES[cmd]
+    return float(max(floor, math.ceil(per_tile * tiles)))
+
+
+class _ServerBridge(BridgeClient):
+    """The client with COMMAND_DEADLINES and AREA_DEADLINES applied by name.
+
+    Host and port come from bridge_client's own resolver (DD_BRIDGE_HOST,
+    DD_BRIDGE_PORT, BATTLEMAP_MCP_PORT, the published port file), resolved
+    on first use, so a bad port variable is named on the first call instead of
+    stopping the server at import.
+    """
+
+    def request(self, cmd: str, /, **params: Any) -> dict:
+        # Every number, including the ids, seeds and limits no tool checks,
+        # must survive the trip into the engine's 32-bit fields.
+        require_storable_payload(params)
+        self._check_older_bridge(cmd)
+        if cmd in AREA_DEADLINES:
+            return self.request_within(area_deadline(cmd, self._map_tiles(params)), cmd, **params)
+        return self.request_within(COMMAND_DEADLINES.get(cmd), cmd, **params)
+
+    def _check_older_bridge(self, cmd: str) -> None:
+        """Stand in for the pin on a bridge that cannot honour it.
+
+        A bridge older than 1.5.0 ignores `expect_instance` and names its
+        instance only inside ping and get_status, so a pinned request would
+        reach whatever map is open. Ask it which map it serves first: a check
+        just before the request, not the bridge's own refusal, so a map opened
+        in the instant between the two is still not caught.
+        """
+        pin = self.pinned_instance
+        if self.reports_instance or cmd == "ping" or (pin is None and not self.keeping_one_map):
+            return
+        with self.pinned(None):
+            serving = self.request_within(None, "ping").get("bridge_instance")
+        if not isinstance(serving, int) or isinstance(serving, bool):
+            return
+        if pin is None:
+            # one_map() on an older bridge: this ping is its first reply.
+            if not self.reports_instance:
+                self._replies.pin = serving
+        elif serving != pin:
+            raise MapReplacedError(
+                f"{MAP_REPLACED_PREFIX} a different map is open in Dungeondraft now, so "
+                f"{cmd} was not sent (checked by the companion: this bridge is older than "
+                "1.5.0 and cannot refuse it itself)",
+                cmd=cmd,
+            )
+
+    def _map_tiles(self, params: dict) -> int:
+        """Tiles of the larger of the open map and a requested width x height.
+
+        A failed read takes the largest map rather than raising: crop_map
+        reads `last_command` to tell whether set_map_size was sent, so this
+        read must never fail in its place. The command then reports its own
+        error.
+        """
+        try:
+            w, h = self.request("get_status")["map_size_woxels"]
+            tiles = round(w / WOXELS_PER_TILE) * round(h / WOXELS_PER_TILE)
+            if "width" in params and "height" in params:
+                tiles = max(tiles, int(params["width"]) * int(params["height"]))
+        except (DungeondraftMCPError, KeyError, TypeError, ValueError):
+            return PATCH_MAP_TILES_MAX * PATCH_MAP_TILES_MAX
+        return tiles
+
 
 INSTRUCTIONS = """\
 Build maps in a live Dungeondraft. Call ping, then get_status: most tools need
@@ -116,8 +258,8 @@ an open map; get_status gives map_center and map_size_woxels. If ping
 fails, Dungeondraft needs a map open and the bridge mod
 (install_dungeondraft_bridge); don't retry blindly.
 
-The map is shared: others change it between turns. Re-read it before
-saying what's on it; never answer from memory.
+The map is shared and changes between turns: re-read it before saying
+what's on it; never answer from memory.
 
 Coordinates are woxels: 256 woxels = 1 tile, origin top-left, y grows DOWN.
 Rects: [x, y, w, h]. Rotation: degrees.
@@ -130,37 +272,36 @@ place_prefab / place_objects -> scatter_objects -> add_light -> look ->
 save_map, after each stage.
 
 Batch: place_objects, delete_elements take many in one undo step;
-list_assets takes `searches`. checkpoint(label) before a multi-step
-request; rollback_checkpoint(label) undoes it.
+list_assets takes `searches`. checkpoint(label) before multi-step
+work; rollback_checkpoint(label) undoes it.
 
-Hex or custom grid? get_snap_settings; snap='auto' follows it.
+Hex/custom grid? get_snap_settings; snap='auto' follows it.
 
-Floors: place_pattern tiles a room; fill_region / paint_terrain paint blended
-ground; paint_material an edged patch; dig_cave caves.
-Resize or crop: set_map_size, crop_map.
+Floors: place_pattern tiles; fill_region / paint_terrain blend ground;
+paint_material an edged patch; dig_cave caves.
+Resize/crop: set_map_size, crop_map.
 
-scatter_objects for incidental detail; arrange_objects to line walls, seat
-tables, dress surfaces. Hand-placed rows read as a grid; run shadow paths
-along walls.
+scatter_objects for incidental detail; arrange_objects to line walls and
+seat tables. Hand-placed rows read as a grid; run shadow paths along walls.
 
-Map-making procedures: get_skill() lists them. Read the one that fits
-before building or reviewing a map.
+get_skill() lists map-making procedures; read the fitting one before
+building or reviewing.
 
-Only draw_wall walls, add_portal doors and add_light lights reach a VTT:
-export_dd2vtt writes one, import_dd2vtt rebuilds one.
+Only draw_wall walls, add_portal doors and add_light lights reach a VTT
+(export_dd2vtt writes one, import_dd2vtt reads one).
 
-Look: fit_elements(), screenshot. You see images; the user does not:
-if they ask to see one, give them its saved file path.
+Look: fit_elements(), screenshot. The user does not see your images:
+if they ask for one, give them its saved file path.
 
 No dedicated tool? list_tool_controls, tool_action, set_tool_option.
 
-If ping or get_status has update_available, tell the user its message and url
-once a session. If they say paused, the user paused you: tell them;
-make no edits until resumed.
+If ping or get_status has update_available, tell the user its message
+once a session; on a yes, update_companion. If they say paused, the user
+paused you: tell them; edit nothing until resumed.
 """
 
 mcp = MCPServer("battlemap", instructions=INSTRUCTIONS)
-bridge = BridgeClient(HOST, PORT)
+bridge = _ServerBridge()
 
 _log = logging.getLogger(__name__)
 
@@ -209,6 +350,43 @@ def _unexpected(name: str, exc: Exception) -> DungeondraftMCPError:
     )
 
 
+def _after_send(name: str, exc: BridgeUnavailableError) -> BridgeUnavailableError:
+    """The same failure, plus how to find out whether the command ran.
+
+    Past the send the client correctly never replays a command, but the
+    model's natural next move was to call the tool again, which repeats an
+    edit that did run. Dungeondraft may also still be finishing it.
+    """
+    told = BridgeUnavailableError(
+        f"{exc} Do not repeat it blind: Dungeondraft may still be finishing it. Call "
+        "get_status (undo_depth, counts, saving) and get_recent_nodes to see whether it "
+        f"took effect before calling {name} again."
+    )
+    told.last_command = exc.last_command
+    return told
+
+
+# Every registered tool's argument names, recorded as each is registered: what
+# downloaded skills are checked against (skill_updates.choose).
+_TOOL_ARGUMENTS: dict[str, frozenset[str]] = {}
+
+
+def one_map(fn: _Tool) -> _Tool:
+    """Keep a tool that reads the map, then edits by what it read, on one map.
+
+    Its requests are pinned to the bridge instance that answers its first
+    one; a map opened part-way starts another instance, which refuses the
+    rest (MapReplacedError). Goes under @tool().
+    """
+
+    @functools.wraps(fn)
+    def kept(*args: Any, **kwargs: Any) -> Any:
+        with bridge.one_map():
+            return fn(*args, **kwargs)
+
+    return kept  # type: ignore[return-value]
+
+
 def tool() -> Callable[[_Tool], _Tool]:
     """Register a tool, returning the function itself unchanged.
 
@@ -224,6 +402,10 @@ def tool() -> Callable[[_Tool], _Tool]:
             with timing.tool_call(fn.__name__) as row:
                 try:
                     sent = _model_text(fn(*args, **kwargs))
+                except BridgeUnavailableError as exc:
+                    if exc.last_command is None:
+                        raise
+                    raise _after_send(fn.__name__, exc) from exc
                 except (ToolError, MCPError):
                     raise
                 except Exception as exc:
@@ -233,6 +415,7 @@ def tool() -> Callable[[_Tool], _Tool]:
                 return sent
 
         mcp.add_tool(for_the_model, structured_output=False)
+        _TOOL_ARGUMENTS[fn.__name__] = frozenset(inspect.signature(fn).parameters)
         return fn
 
     return register
@@ -305,9 +488,23 @@ def _remove_captures(captures: list[Path]) -> int:
     return removed
 
 
-def _prune_captures(keep: int | None = None) -> int:
-    """Keep the newest configured number of generated captures in mcp_output."""
-    return _remove_captures(_generated_capture_files()[_capture_keep() if keep is None else keep :])
+def _prune_captures(keep: int | None = None, returning: str | None = None) -> int:
+    """Keep the newest configured number of captures in mcp_output, per pool.
+
+    Exports are deliverables, so they are counted apart from screenshots and
+    previews: twenty look-arounds no longer delete the render the user was
+    handed. `returning` is the file the caller is about to name in
+    its reply; it is never removed, so a retention of 0 cannot hand over a path
+    that was just deleted.
+    """
+    keep = _capture_keep() if keep is None else keep
+    spare = Path(returning).name if returning else None
+    pools: dict[bool, list[Path]] = {True: [], False: []}
+    for path in _generated_capture_files():
+        pools[path.name.startswith("export-")].append(path)
+    return _remove_captures(
+        [path for pool in pools.values() for path in pool[keep:] if path.name != spare]
+    )
 
 
 def _prune_traces(keep: int = TRACE_KEEP) -> int:
@@ -338,7 +535,7 @@ def _capture_path(reported: object, expected_name: str | None = None) -> str:
 
 
 def _pil_image():
-    """Pillow's Image module, imported on first use.
+    """Pillow's Image module, imported on first use, with the shared pixel limit.
 
     Only captures need it, and every client session runs its own companion.
     Deferring it saves each idle one about 1.6 MB (macOS, median peak RSS of
@@ -346,9 +543,7 @@ def _pil_image():
     imports cryptography (~4 MB) and its HTTP stack (~18 MB) at module load
     even for stdio.
     """
-    from PIL import Image
-
-    return Image
+    return image_import.pillow()
 
 
 def _downscale(data: bytes, max_px: int | None, fmt: str) -> bytes:
@@ -363,7 +558,7 @@ def _downscale(data: bytes, max_px: int | None, fmt: str) -> bytes:
     if not max_px:
         return data
     PILImage = _pil_image()
-    with PILImage.open(io.BytesIO(data)) as rendered:
+    with PILImage.open(io.BytesIO(data), formats=image_import.EXPORT_FORMATS) as rendered:
         width, height = rendered.size
         if max(width, height) <= max_px:
             return data
@@ -396,11 +591,17 @@ def _wait_for_file(path: str, timeout: float = 60.0) -> bytes:
     while time.monotonic() < deadline:
         try:
             data = Path(path).read_bytes()
-            with PILImage.open(io.BytesIO(data)) as rendered:
+            with PILImage.open(io.BytesIO(data), formats=image_import.EXPORT_FORMATS) as rendered:
                 rendered.verify()
-            with PILImage.open(io.BytesIO(data)) as rendered:
+            with PILImage.open(io.BytesIO(data), formats=image_import.EXPORT_FORMATS) as rendered:
                 rendered.load()
             return data
+        except PILImage.DecompressionBombError as exc:
+            # Complete on disk, just past the decode limit; waiting cannot help.
+            raise ValidationError(
+                f"the render at {path} is too large to decode ({exc}); the file is "
+                "saved, but use a lower ppi to see it here"
+            ) from exc
         except (OSError, ValueError, SyntaxError):
             # Missing/partial files are normal while the engine writes.
             pass
@@ -414,19 +615,8 @@ def _wait_for_file(path: str, timeout: float = 60.0) -> bytes:
 
 
 def _package_bridge_sha256() -> str | None:
-    """SHA-256 of this package's bridge source, prepared the way the bridge hashes itself.
-
-    Dungeondraft compiles a mod from its text with a header of its own
-    prepended; the bridge hashes what was compiled minus that header, which is
-    this file's text. Carriage returns are dropped on both sides so a CRLF
-    checkout agrees.
-    """
-    script = Path(str(installer.payload_root())) / "scripts" / "tools" / "mcp_bridge.gd"
-    try:
-        text = script.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError):
-        return None
-    return hashlib.sha256(text.replace("\r", "").encode("utf-8")).hexdigest()
+    """This package's bridge source hash (installer.package_bridge_sha256)."""
+    return installer.package_bridge_sha256()
 
 
 @tool()
@@ -449,14 +639,16 @@ def ping() -> dict:
     in the running bridge's .ddmod (absent from bridges before 1.4). When they
     differ, `version_note` says which to update.
 
-    `update_available` appears when a newer release has been published. The
-    companion cannot update itself: pass its message and url to the user.
+    `update_available` appears when a newer release has been published: pass
+    its message to the user. On their yes, update_companion updates a
+    downloaded companion; other installs get their own steps in the message.
     `duplicate_installs` appears when Claude has this server installed more
     than one way: pass its message to the user too.
     """
     result = bridge.request("ping")
     if not isinstance(result, dict):
         return result
+    _remember_bridge_protocol(result)
     _add_update_notice(result)
     try:
         installs = client_config.claude_installs()
@@ -483,19 +675,30 @@ def ping() -> dict:
 
 
 def _add_versions(result: dict) -> None:
-    """Runtime behavior and validation."""
     result["companion_version"] = __version__
     running = result.get("bridge_version")
     if not running:
         result.pop("bridge_version", None)
         return
-    if running != __version__:
+    if running == __version__:
+        return
+    bridge_release, companion_release = updates.parse(str(running)), updates.parse(__version__)
+    if bridge_release and companion_release and bridge_release > companion_release:
+        # The mod was updated and this chat still runs the older companion:
+        # installing its bridge would put an older one over the newer.
         result["version_note"] = (
-            f"Dungeondraft is running bridge {running}, and this companion is "
-            f"{__version__}. Install the bridge from this companion "
-            "(install_dungeondraft_bridge) and restart Dungeondraft, or update "
-            "whichever is older."
+            f"Dungeondraft is running bridge {running}, newer than this companion "
+            f"({__version__}): the bridge was updated. Start a new chat to use the "
+            "updated companion. Do not install the bridge from this one; that would "
+            "put an older bridge over the newer."
         )
+        return
+    result["version_note"] = (
+        f"Dungeondraft is running bridge {running}, and this companion is "
+        f"{__version__}. Install the bridge from this companion "
+        "(install_dungeondraft_bridge) and restart Dungeondraft, or update "
+        "whichever is older."
+    )
 
 
 @tool()
@@ -534,8 +737,72 @@ def _add_update_notice(result: Any) -> Any:
     """Carry a newer published release to the model, which tells the user."""
     notice = updates.available()
     if notice is not None and isinstance(result, dict):
+        notice = dict(notice)
+        held_back = _skills_held_back()
+        if held_back:
+            notice["skills_note"] = held_back
         result["update_available"] = notice
     return result
+
+
+# The bridge protocol from the last ping, for choosing skills; None before any.
+_bridge_protocol: int | None = None
+# Why get_skill last held a downloaded set back for a tool this companion
+# lacks, or None.
+_skill_fallback: str | None = None
+
+
+def _remember_bridge_protocol(result: dict) -> None:
+    global _bridge_protocol
+    protocol = result.get("protocol")
+    if isinstance(protocol, int) and not isinstance(protocol, bool):
+        _bridge_protocol = protocol
+
+
+def _tool_arguments() -> dict[str, frozenset[str]]:
+    """Every tool this companion registers, with its argument names."""
+    return dict(_TOOL_ARGUMENTS)
+
+
+# The last choice, with what it depended on. A cached set never changes once
+# it appears (a newer fetch adds another folder), so a choice stands until the
+# bridge protocol, the newest set or the trusted keys change.
+_skill_choice: tuple[tuple, skill_updates.Choice] | None = None
+
+
+def _choose_skills() -> skill_updates.Choice:
+    global _skill_choice
+    cache = skill_updates.default_cache_root()
+    key = (_bridge_protocol, cache, skill_updates.newest_set(cache), signed_manifest.TRUSTED_KEYS)
+    if _skill_choice is None or _skill_choice[0] != key:
+        choice = skill_updates.choose(
+            packed_root=installer.skills_payload_root(),
+            cache_root=cache,
+            tools=_tool_arguments(),
+            bridge_protocol=_bridge_protocol,
+        )
+        _skill_choice = (key, choice)
+    return _skill_choice[1]
+
+
+def _skill_library() -> tuple[skills.Library, dict]:
+    """The skills to serve now, and which copy that is. Never touches the network."""
+    global _skill_fallback
+    choice = _choose_skills()
+    _skill_fallback = choice.reason if choice.needs_companion else None
+    if choice.source == "downloaded":
+        return skills.Library(data=choice.files), choice.describe()
+    return skills.Library(choice.root), choice.describe()
+
+
+def _skills_held_back() -> str | None:
+    """Downloaded skills kept back because this companion lacks a tool they use."""
+    if _skill_fallback is None:
+        return None
+    return (
+        "Newer map-making procedures are downloaded but need a newer companion "
+        f"({_skill_fallback}); updating the companion lets get_skill serve them."
+    )
 
 
 @tool()
@@ -573,7 +840,63 @@ def list_asset_packs() -> dict:
     prepare_map_with_packs, which writes a copy of the open map that includes
     the packs and opens it.
     """
-    return bridge.request("list_asset_packs")
+    listed = bridge.request("list_asset_packs")
+    included = listed.get("included_in_this_map") or []
+    counts = _thumbnail_counts(listed, [str(p.get("id", "")) for p in included])
+    if counts is not None:
+        for pack in included:
+            pack["images_without_thumbnail"] = counts.get(str(pack.get("id", "")))
+        warning = _thumbnail_warning(listed, counts, "")
+        if warning:
+            listed["thumbnail_warning"] = warning
+    return _bounded(listed)
+
+
+# A pack's first load in a profile can crash Dungeondraft while it builds the
+# pack's thumbnails (measured 2026-11-29, macOS: 12 of 14 fresh processes with
+# none cached, 0 of 11 with the cache complete; a crashed launch keeps what it
+# wrote, and one relaunch completed it). The companion only counts: it never
+# writes into Dungeondraft's own folder.
+def _thumbnail_counts(listed: dict, ids: list[str]) -> dict[str, int | None] | None:
+    """Images without a cached thumbnail, per pack id; None when it cannot tell.
+
+    The bridge names the cache folder (`thumbnails_dir`, taken out of the
+    reply because the path names the user); an older bridge does not, and an
+    unreadable pack folder leaves the counts unknown too. A pack that opted
+    out of third-party reading counts as None.
+    """
+    folder = listed.pop("thumbnails_dir", None)
+    if not folder or not ids:
+        return None
+    try:
+        mounted = {
+            str(p.get("id")): str(p.get("version", "")) for p in listed.get("installed") or []
+        }
+        found = pack_contents.discover(pack_contents.assets_directory(), mounted)["packs"]
+    except (ValidationError, OSError):
+        return None
+    cached = pack_contents.cached_thumbnails(Path(folder))
+    return {
+        pack_id: pack_contents.images_without_thumbnail(found[pack_id], cached)
+        for pack_id in ids
+        if pack_id in found
+    }
+
+
+def _thumbnail_warning(listed: dict, counts: dict[str, int | None], saved: str) -> str:
+    names = {
+        str(p.get("id")): str(p.get("name") or p.get("id")) for p in listed.get("installed") or []
+    }
+    short = {pack_id: n for pack_id, n in counts.items() if n}
+    if not short:
+        return ""
+    packs = ", ".join(f"{names.get(pack_id, pack_id)} ({n})" for pack_id, n in short.items())
+    return (
+        f"Dungeondraft has not yet made thumbnails for some images of: {packs}. The first "
+        "time it loads such a pack it builds them, and that can crash it (seen on Windows, "
+        f"macOS and Linux). {saved}If it closes, start it again and reopen the map: the next "
+        "load finishes the thumbnails, and nothing is lost."
+    )
 
 
 @tool()
@@ -599,13 +922,15 @@ def prepare_map_with_packs(filename: str, packs: list[str] | None = None) -> dic
     The open map is saved first so the copy is current. Assets from a pack the
     map does not include are not merely hidden: placing one produces an object
     Dungeondraft erases on load, so include the packs rather than reaching past
-    them.
+    them. A pack's first load can crash Dungeondraft until its thumbnails are
+    made: pass any `thumbnail_warning` on.
     """
     name = require_bare_filename(filename)
     if not name.endswith(".dungeondraft_map"):
         name += ".dungeondraft_map"
 
-    installed = bridge.request("list_asset_packs")["installed"]
+    listed = bridge.request("list_asset_packs")
+    installed = listed["installed"]
     if not installed:
         raise ValidationError(
             "no asset packs are installed, so there is nothing to include; "
@@ -629,10 +954,15 @@ def prepare_map_with_packs(filename: str, packs: list[str] | None = None) -> dic
             available = ", ".join(sorted(p["id"] for p in installed))
             raise ValidationError(f"not installed: {missing}. Installed ids: {available}")
     manifest = build_manifest(installed, packs)
+    thumbnail_ids = [str(entry.get("id", "")) for entry in manifest]
+    thumbnail_counts = _thumbnail_counts(listed, thumbnail_ids)
 
     status = bridge.request("get_status")
     if not status.get("map_open"):
         raise ValidationError("no map open to copy")
+    # Every step below must reach the bridge that read `source`; a map the
+    # user opens part-way through starts another instance.
+    copying = status.get("bridge_instance")
     source = map_file_path(status)
     if not source:
         raise ValidationError(
@@ -644,25 +974,86 @@ def prepare_map_with_packs(filename: str, packs: list[str] | None = None) -> dic
     destination = require_within(save_directory, save_directory / name)
     if destination == Path(source).resolve():
         raise ValidationError(
-            f"{name} IS the open map. This prepares a copy and leaves the original "
-            "untouched — choose a different filename"
+            f"{name} IS the open map. This saves the open map to its own file, "
+            "then writes the copy under a new name — choose a different filename"
         )
     if destination.exists():
         raise ValidationError(f"{name} already exists; choose another name")
 
     before = int((status.get("saving") or {}).get("saves_seen", 0))
-    saved = bridge.request("save_map")
+    # Pinned from the save to the open: a map opened in between refuses both,
+    # so neither the save nor the open can reach it.
+    with bridge.pinned(copying):
+        try:
+            saved = bridge.request("save_map")
+        except MapReplacedError as exc:
+            raise ValidationError(_copy_replaced(source)) from exc
+        return _copy_and_open(
+            saved, before, copying, source, destination, manifest, listed, thumbnail_counts
+        )
+
+
+def _copy_replaced(source: str) -> str:
+    return (
+        "another map was opened in Dungeondraft while preparing the copy, so nothing "
+        f"was copied. {source} is unchanged; open it and call prepare_map_with_packs again"
+    )
+
+
+def _copy_and_open(
+    saved: dict,
+    before: int,
+    copying: int | None,
+    source: str,
+    destination: Path,
+    manifest: list,
+    listed: dict,
+    thumbnail_counts: dict[str, int | None] | None,
+) -> dict:
+    """prepare_map_with_packs once the save has started: wait, copy, open."""
+    if _replaced(copying, bridge.last_instance):
+        raise ValidationError(_copy_replaced(source))
     if saved.get("started") is False:
         raise ValidationError("could not save the open map before copying it")
-    _wait_for_save(expected_path=str(saved.get("path") or ""), saves_before=before)
+    _wait_for_save(
+        expected_path=str(saved.get("path") or ""), saves_before=before, instance=copying
+    )
 
     report = prepare_map_file(Path(source), destination, manifest)
-    answering = _status_before_open()
-    bridge.request("open_map", path=str(destination))
+    if thumbnail_counts is not None:
+        report["thumbnails"] = [
+            {"id": pack_id, "images_without_thumbnail": n}
+            for pack_id, n in thumbnail_counts.items()
+        ]
+        warning = _thumbnail_warning(
+            listed, thumbnail_counts, "The open map was saved first, so it is safe. "
+        )
+        if warning:
+            report["thumbnail_warning"] = warning
+    # The instance the open has to see replaced. A bridge too old to report
+    # one in get_status gets the reading it always had.
+    answering = {"bridge_instance": copying} if copying is not None else _status_before_open()
+    try:
+        _send_open(str(destination))
+    except UnsavedEditsError as exc:
+        # The save above emptied the bridge's count, so an edit landed between
+        # it and the open (another session). Keep it: never discard for them.
+        report["opened"] = False
+        report["note"] = f"the prepared copy {destination} was written but NOT opened: {exc}"
+        return report
+    except MapReplacedError:
+        # The pin refused it: opening over that map would replace it unasked.
+        report["opened"] = False
+        report["note"] = (
+            f"the prepared copy {destination} was written but NOT opened: another map "
+            "was opened in Dungeondraft meanwhile, and it was left as it is. Ask the "
+            "user before opening the copy over it"
+        )
+        return report
     _forget_scattered()
     # This used to report opened: True the moment the command was sent, so a
     # placement made straight afterwards could reach the map being replaced.
-    arrived = _wait_for_map(str(destination), previous=answering)
+    arrived = _wait_for_map(str(destination), previous=_opened_by(answering))
     report["opened"] = arrived["opened"]
     report["note"] = (
         "the prepared copy is now the open map; list_assets here offers every "
@@ -678,6 +1069,45 @@ ELEMENT_READ_BUDGET = 20000
 # Most cells validate_floorplan will flood-fill. Past this the analysis is not
 # slow but unbounded, and it runs in this process rather than the editor's.
 MAX_ANALYSIS_CELLS = 400_000
+
+
+# The fields of a listed element that analysis does arithmetic on. The bridge
+# sends null for a value JSON cannot carry (an infinite position, set by a raw
+# client or an older companion), and one such element used to stop a whole
+# tool with a TypeError that named nothing.
+_NUMBER_FIELDS = ("position", "points", "scale", "rotation")
+
+
+def _has_null(value: Any) -> bool:
+    if value is None:
+        return True
+    return isinstance(value, list) and any(_has_null(v) for v in value)
+
+
+def _set_aside_unreadable(elements: list) -> tuple[list, list[dict]]:
+    """The elements analysis can use, and the rest with why, by id."""
+    usable: list = []
+    unreadable: list[dict] = []
+    for element in elements:
+        bad = [k for k in _NUMBER_FIELDS if k in element and _has_null(element[k])]
+        if not bad:
+            usable.append(element)
+            continue
+        unreadable.append(
+            {
+                "id": element.get("id"),
+                "kind": element.get("kind"),
+                "reason": f"its {', '.join(bad)} holds a value Dungeondraft cannot store "
+                "(infinite or not a number), so it was left out; delete it or give it a "
+                "real position",
+            }
+        )
+    return usable, unreadable
+
+
+def _unreadable_in(covers: list[dict]) -> list[dict]:
+    """Every element _read_all set aside, across the kinds read."""
+    return [e for cover in covers for e in cover.get("unreadable", [])]
 
 
 def _read_all(
@@ -706,12 +1136,19 @@ def _read_all(
         offset += len(batch)
         if not batch or offset >= total or len(elements) >= budget:
             break
-    return elements, {
-        "kind": kind,
-        "total": total,
-        "read": len(elements),
-        "complete": len(elements) >= total,
-    }
+    read = len(elements)
+    elements, unreadable = _set_aside_unreadable(elements)
+    cover = {"kind": kind, "total": total, "read": read, "complete": read >= total}
+    if unreadable:
+        cover["unreadable"] = unreadable
+    return elements, cover
+
+
+def _coverage_shortfall(coverages: list[dict]) -> str:
+    """ "walls 500 of 900, ..." for each kind not read in full, else ""."""
+    return ", ".join(
+        f"{c['kind']} {c['read']} of {c['total']}" for c in coverages if not c["complete"]
+    )
 
 
 def _with_coverage(report: dict, coverages: list[dict]) -> dict:
@@ -719,11 +1156,13 @@ def _with_coverage(report: dict, coverages: list[dict]) -> dict:
     report["coverage"] = {
         cover["kind"]: {k: cover[k] for k in ("total", "read", "complete")} for cover in coverages
     }
-    missed = [cover for cover in coverages if not cover["complete"]]
-    report["complete"] = not missed
-    if missed:
+    unreadable = _unreadable_in(coverages)
+    if unreadable:
+        report["unreadable_elements"] = unreadable
+    short = _coverage_shortfall(coverages)
+    report["complete"] = not short
+    if short:
         report["ok"] = False
-        short = ", ".join(f"{c['kind']} {c['read']} of {c['total']}" for c in missed)
         warning = (
             f"INCOMPLETE: only {short} could be read, so this verdict does not cover "
             "the whole map and is NOT a clean result."
@@ -743,6 +1182,7 @@ def _wait_for_save(
     saves_before: int = -1,
     timeout: float = 60.0,
     strict: bool = True,
+    instance: int | None = None,
 ) -> dict:
     """Block until Dungeondraft has DEMONSTRABLY finished writing the map.
 
@@ -754,11 +1194,29 @@ def _wait_for_save(
     caller that merely waited for its own save gets `{\"completed\": False}` and
     the reason: the save may still be running, and the one thing that must not
     follow an uncertain save is another save.
+
+    `instance` is the bridge that started the save. A map opened during the
+    wait starts another one, whose counters begin again and never show this
+    save, so that ends the wait at once instead of after `timeout`.
     """
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     state: dict = {}
-    while time.time() < deadline:
-        state = bridge.request("get_status")["saving"]
+    while time.monotonic() < deadline:
+        # Unpinned: a replaced map is an answer here, not a refusal.
+        with bridge.pinned(None):
+            status = bridge.request("get_status")
+        state = status["saving"]
+        if _replaced(instance, status.get("bridge_instance")):
+            replaced = "another map was opened in Dungeondraft before this save could be confirmed"
+            if strict:
+                raise ValidationError(f"{replaced}, so the file must not be copied")
+            return {
+                "path": expected_path,
+                "completed": False,
+                "reason": "map_replaced",
+                "note": f"{replaced}, so whether the file was written is unknown; check its "
+                "timestamp. The open map is now a different one.",
+            }
         if (
             expected_path
             and not state.get("in_flight")
@@ -859,6 +1317,9 @@ MAX_SEARCHES = 8
 # Longest pack id or name list_assets(pack=) accepts. Ids are 8 characters;
 # names are a pack author's title.
 MAX_PACK_REF = 120
+# A theme for list_assets: the bridge refuses longer input and searches at most
+# MAX_SEARCHES of the theme's words.
+MAX_THEME_CHARS = 64
 # The most assets one multi-term call returns in total. A term's own `limit`
 # still applies; this is what stops several generous terms compounding into one
 # enormous result. Measured: four terms at limit=40 returned 160 paths in a
@@ -1129,6 +1590,18 @@ def list_assets(
             description="Id or name of a pack this map includes; limits results to it.",
         ),
     ] = "",
+    theme: Annotated[
+        str,
+        Field(
+            max_length=MAX_THEME_CHARS,
+            description=(
+                "A theme ('kitchen', 'tavern', 'forest') instead of search terms: the "
+                f"Theme Search mod names its words and up to {MAX_SEARCHES} are searched, "
+                "with results under `results` as for `searches`. Objects only. "
+                "Refused without the mod."
+            ),
+        ),
+    ] = "",
 ) -> dict:
     """List asset paths in a category, optionally filtered by a case-insensitive substring.
 
@@ -1163,6 +1636,7 @@ def list_assets(
     vanilla_only: core assets only, so packs cannot crowd them out of a page.
     pack: id or name of a pack this map includes (list_asset_packs); results
     come from it alone. Others are refused, naming the choices.
+    theme: a theme's words, with the Theme Search mod.
     """
     require_choice(match_mode, list(MATCH_MODES), "match_mode")
     if not 0.0 <= min_score <= 1.0:
@@ -1176,6 +1650,15 @@ def list_assets(
             )
         chosen_pack = _resolve_included_pack(pack)
         scope = [f"packs/{chosen_pack['id']}/".lower()]
+    theme_info: dict | None = None
+    if theme.strip():
+        if search or searches is not None:
+            raise ValidationError("pass theme, search or searches, not more than one")
+        if category != "Objects":
+            raise ValidationError("theme searches Objects only")
+        theme_info = bridge.request("theme_terms", theme=theme.strip())
+        # A word Theme Search does not know is searched as itself, as the mod does.
+        searches = list(theme_info.get("terms") or [theme.strip().lower()])
     if searches is not None:
         result = _list_assets_many(
             category, searches, search, limit, vanilla_only, match_mode, min_score, scope
@@ -1194,6 +1677,11 @@ def list_assets(
             )
     if chosen_pack is not None:
         result["pack"] = chosen_pack
+    if theme_info is not None:
+        result["theme"] = {
+            key: theme_info.get(key)
+            for key in ("theme", "found", "terms", "words_in_index", "related_themes")
+        }
     return result
 
 
@@ -1374,16 +1862,13 @@ def get_skill(name: str = "", file: str = "") -> dict | str:
 
     Call with no arguments to list them, each with when to use it. Before
     building or reviewing a map, read the one that fits the request:
-    get_skill(name="..."). It ends with the files it links to (shared
-    references, other skills); read those with get_skill(file="...") when it
-    tells you to. Plain markdown comes back.
-
-    If your client already loaded these as skills (a Claude Code plugin or a
-    Codex install), use those instead; the content is the same.
-    """
+    get_skill(name=\"...\"). It ends with the files it links to (shared
+    references, other skills); read those with get_skill(file=\"...\") when it
+    tells you to. Plain markdown comes back."""
+    library, served = _skill_library()
     if not name and not file:
-        return skills.listing()
-    return skills.read(name=name, file=file)
+        return skills.listing(library, served)
+    return skills.read(name=name, file=file, library=library)
 
 
 @tool()
@@ -1447,10 +1932,13 @@ def search_pack_contents(
         listed = bridge.request("list_asset_packs")
         mounted = {str(p.get("id")): str(p.get("version", "")) for p in listed.get("installed", [])}
         included = {str(p.get("id")) for p in listed.get("included_in_this_map", [])}
-    except BridgeUnavailableError:
+    except DungeondraftMCPError as exc:
+        # Unreachable, untrusted (another release's token) or an older bridge:
+        # all leave the file search intact.
         bridge_note = (
-            "Dungeondraft is not reachable, so whether it has each pack loaded "
-            "and whether the open map includes it are unknown (null)."
+            "Dungeondraft is not reachable or could not answer, so whether it has "
+            "each pack loaded and whether the open map includes it are unknown "
+            f"(null): {exc}"
         )
     found = pack_contents.discover(folder, mounted)
     available = found["packs"]
@@ -1498,12 +1986,15 @@ def search_pack_contents(
         result["duplicate_pack_files"] = duplicates
     if bridge_note:
         result["note"] = bridge_note
-    return result
+    return _bounded(result)
+
+
+PREVIEW_ASSETS_LIMIT = 32
 
 
 @tool()
 def preview_assets(
-    assets: list[str],
+    assets: Annotated[list[str], Field(max_length=PREVIEW_ASSETS_LIMIT)],
     category: str = "Objects",
     columns: int = 4,
     cell_px: int = 128,
@@ -1543,9 +2034,10 @@ def preview_assets(
     """
     if not assets:
         raise ValidationError("assets must not be empty — pass paths from list_assets")
-    if len(assets) > 32:
+    if len(assets) > PREVIEW_ASSETS_LIMIT:
         raise ValidationError(
-            f"{len(assets)} assets is more than one sheet can show usefully (max 32). "
+            f"{len(assets)} assets is more than one sheet can show usefully "
+            f"(max {PREVIEW_ASSETS_LIMIT}). "
             "Narrow the candidates with list_assets first — the point is to choose "
             "between a few, not to browse the library."
         )
@@ -1563,8 +2055,9 @@ def preview_assets(
     )
     # Read and decoded here, not handed to Image(path=...), which base64s any
     # file at all without looking at it.
-    data = _wait_for_file(_capture_path(result.get("path"), "asset_preview.png"), timeout=10.0)
-    _prune_captures()
+    preview = _capture_path(result.get("path"), "asset_preview.png")
+    data = _wait_for_file(preview, timeout=10.0)
+    _prune_captures(returning=preview)
     # The sizes go back as data beside the image: a caption gets ignored (S3).
     facts: dict = {"assets": list(assets), "columns": result.get("columns", columns)}
     for key in ("sizes", "drawn", "woxels_per_cell", "colorable", "missing"):
@@ -1658,6 +2151,7 @@ def validate_scene(samples: int = 48, emitter_reach: float = DEFAULT_EMITTER_REA
         list(terrain.get("weights", [])),
         wall_list,
         slots=terrain.get("slots"),
+        weights2=terrain.get("weights2"),
     )
     lit = find_unexplained_lights(light_list, object_list, reach=emitter_reach)
     return _with_coverage(
@@ -1884,12 +2378,8 @@ def list_levels() -> dict:
 # --------------------------------------------------------------------------
 
 
-SNAP_MODES = ["none", "grid", "auto"]
 # A placement that passes no snap follows the user's Dungeondraft panel.
-SNAP_HELP = (
-    "snap: 'none', 'grid' or 'auto'; see get_snap_settings. Pass 'none' "
-    "only when the user asks for exact coordinates."
-)
+SNAP_MODES = ["none", "grid", "auto"]
 
 
 def _mod_grid(state: dict) -> snapping.SnapGrid | None:
@@ -1971,17 +2461,43 @@ def _snap_points(grid: snapping.SnapGrid | None, points: list[list[float]]) -> l
 # rubble piece and it landed on a hex point (Windows, 2026-09-24). Kept for this
 # server process only, and forgotten when a map opens, since ids are per map.
 _SCATTERED: set[int] = set()
+# The bridge instance those ids belong to. Ids are per map, and the user can
+# open another map in Dungeondraft without this server knowing.
+_scattered_on: object = None
 
 
 def _forget_scattered() -> None:
     _SCATTERED.clear()
 
 
+def _scattered(answered_by: int | None = None) -> set[int]:
+    """The scattered ids, emptied first if the bridge is now serving another map.
+
+    `answered_by` is the instance behind a reply the caller already has. Without
+    one this asks ping, not get_status: it reports `bridge_instance` and walks
+    nothing.
+    """
+    global _scattered_on
+    instance = answered_by
+    if instance is None:
+        reply = bridge.request("ping")
+        instance = reply.get("bridge_instance") if isinstance(reply, dict) else None
+    if instance != _scattered_on:
+        _forget_scattered()
+        _scattered_on = instance
+    return _SCATTERED
+
+
 def _move_snap(
     snap: str, ids: list[int], vanilla: snapping.SnapGrid
 ) -> tuple[snapping.SnapGrid | None, dict]:
     """_snap_grid for a move: an omitted snap leaves scattered detail loose."""
-    if snap == "" and ids and all(int(i) in _SCATTERED for i in ids):
+    if (
+        snap == ""
+        and ids
+        and all(int(i) in _SCATTERED for i in ids)
+        and all(int(i) in _scattered() for i in ids)
+    ):
         if user_settings.snap_default() == "none":
             return None, {}
         return None, {
@@ -2295,8 +2811,6 @@ def place_object(
         params["y"] = y
     if color:
         params["color"] = color
-    if modulate:
-        params["modulate"] = modulate
     if block_light is not None:
         params["block_light"] = block_light
     if light is not None:
@@ -2327,7 +2841,9 @@ class PlacedObject(BaseModel):
 
 @tool()
 def place_objects(
-    objects: list[PlacedObject] | None = None, file: str = "", snap: str = ""
+    objects: Annotated[list[PlacedObject] | None, Field(max_length=BATCH_LIMIT)] = None,
+    file: str = "",
+    snap: str = "",
 ) -> dict:
     """Place many objects at chosen positions in ONE call and ONE undo step.
 
@@ -2509,7 +3025,12 @@ def _arrange_art(assets: list[str], scale: float) -> list[layout.Art]:
                 "bridge predates list_assets sizes. arrange_objects fits drawn art, never "
                 "the canvas. No changes were made."
             )
-        arts.append(layout.art_from(asset, size, drawn, scale))
+        try:
+            arts.append(layout.art_from(asset, size, drawn, scale))
+        except layout.LayoutError as refused:
+            # A ValueError, not a ToolError: outside a handler it reached the
+            # model as "a bug in the companion".
+            raise ValidationError(f"{refused}. No changes were made.") from refused
     return arts
 
 
@@ -2536,6 +3057,7 @@ def _arrange_target(target_id: int | None, mode: str) -> tuple[dict, Box]:
 
 
 @tool()
+@one_map
 def arrange_objects(
     mode: str,
     assets: Annotated[list[str], Field(min_length=1, max_length=MAX_ARRANGE_ASSETS)],
@@ -2616,8 +3138,12 @@ def arrange_objects(
                     raise ValidationError("along and toward take [x, y] points")
                 require_finite(point[0], f"point {index} x")
                 require_finite(point[1], f"point {index} y")
-            walls, _ = _read_all("walls", include_points=True)
-            portals, _ = _read_all("portals")
+            walls, wall_cover = _read_all("walls", include_points=True)
+            portals, portal_cover = _read_all("portals")
+            warnings.extend(
+                f"{e['kind'] or 'element'} {e['id']} left out: {e['reason']}"
+                for e in _unreadable_in([wall_cover, portal_cover])
+            )
             choice = layout.choose_wall(walls, along, wall_id)
             wall = next(w for w in walls if int(w.get("id", -1)) == choice.segment.wall_id)
             half = _wall_half_thickness(wall)
@@ -2811,6 +3337,9 @@ def draw_path(
 
     snap: 'none', 'grid' or 'auto'; see get_snap_settings.
     """
+    require_finite(smoothness, "smoothness")
+    if width is not None:
+        require_positive(width, "width")
     require_points(points, minimum=2)
     require_choice(sorting, [0, 1], "sorting")
     grid, snap_info = _snap_grid(snap)
@@ -2853,7 +3382,7 @@ def add_light(
     shadows: bool = True,
     asset: str = "",
     snap: str = "",
-    lights: list[PlacedLight] | None = None,
+    lights: Annotated[list[PlacedLight] | None, Field(max_length=BATCH_LIMIT)] = None,
 ) -> dict:
     """Add a light at a woxel position. Returns the new element id.
 
@@ -2921,6 +3450,11 @@ def add_portal(
 
     By default the portal MOUNTS on the nearest wall and the wall cuts a gap
     around it (like placing a door by hand)."""
+    require_finite(x, "x")
+    require_finite(y, "y")
+    require_positive(radius, "radius")
+    require_positive(snap_max, "snap_max")
+    require_finite(rotation, "rotation")
     require_choice(mount, ["wall", "free"], "mount")
     chosen = closed if closed is not None else vtt_closed(asset)
     grid, snap_info = _snap_grid(snap)
@@ -2999,6 +3533,9 @@ def add_roof(
     asset: a Roofs asset path (list_assets('Roofs')). type: 0=gable, 1=hip,
     2=dormer. Roofs render above everything (z 800). Undoable as a create.
     """
+    require_positive(width, "width")
+    require_finite(sun_angle, "sun_angle")
+    require_finite(sun_contrast, "sun_contrast")
     require_points(points, minimum=2)
     require_choice(type, [0, 1, 2], "type")
     require_choice(sorting, [0, 1], "sorting")
@@ -3066,6 +3603,7 @@ def place_pattern(
 
 
 @tool()
+@one_map
 def build_room(
     rect: list[float] | None = None,
     points: list[list[float]] | None = None,
@@ -3190,6 +3728,8 @@ def build_room(
     result = bridge.request("build_room", **params)
     if shared:
         result = {**result, "shared_edges": shared}
+    if coverage.get("unreadable"):
+        result = {**result, "unreadable_elements": coverage["unreadable"]}
     if not coverage["complete"]:
         unread = coverage["total"] - coverage["read"]
         result = {
@@ -3202,6 +3742,9 @@ def build_room(
             ),
         }
     return _with_snap(result, snap_info)
+
+
+MAX_AVOID_RECTS = 32
 
 
 @tool()
@@ -3219,7 +3762,7 @@ def scatter_objects(
     layer: int = 100,
     seed: int | None = None,
     wall_margin: float | None = None,
-    avoid_rects: list[list[float]] | None = None,
+    avoid_rects: Annotated[list[list[float]] | None, Field(max_length=MAX_AVOID_RECTS)] = None,
 ) -> dict:
     """Scatter objects randomly over a rectangular area, with jittered scale and rotation.
 
@@ -3254,11 +3797,12 @@ def scatter_objects(
     Returns the ids placed, how many attempts it took, and a note if it could not
     fit the requested count.
     """
+    require_finite(min_gap, "min_gap")
+    require_finite(rotation_min, "rotation_min")
+    require_finite(rotation_max, "rotation_max")
     require_rect(rect)
     if not assets:
         raise ValidationError("assets must not be empty")
-    if len(rect) != 4:
-        raise ValidationError("rect must be [x, y, w, h]")
     require_positive(scale_min, "scale_min")
     require_positive(scale_max, "scale_max")
     if scale_max < scale_min:
@@ -3292,14 +3836,14 @@ def scatter_objects(
             raise ValidationError("wall_margin must be 0 or more")
         params["wall_margin"] = wall_margin
     if avoid_rects:
-        if len(avoid_rects) > 32:
-            raise ValidationError("avoid_rects is capped at 32 rects")
+        if len(avoid_rects) > MAX_AVOID_RECTS:
+            raise ValidationError(f"avoid_rects is capped at {MAX_AVOID_RECTS} rects")
         for index, avoid in enumerate(avoid_rects):
             require_rect(avoid, f"avoid_rects[{index}]")
         params["avoid_rects"] = avoid_rects
     result = bridge.request("scatter_objects", **params)
-    if isinstance(result, dict):
-        _SCATTERED.update(int(i) for i in result.get("ids") or [])
+    if isinstance(result, dict) and result.get("ids"):
+        _scattered(bridge.last_instance).update(int(i) for i in result["ids"])
     return result
 
 
@@ -3316,7 +3860,11 @@ def add_text(
 
     size: font size in points (default ~32). color: '#rrggbb' (default black).
     font: a DD font name; omit to keep the default font.
+    On Windows, leave emoji out: the request is refused and nothing is added,
+    even though the error says it may have run.
     """
+    require_finite(x, "x")
+    require_finite(y, "y")
     require_hex_color(color, "color")
     params: dict = {"text": text}
     if x is not None:
@@ -3412,6 +3960,17 @@ def generate_dungeon(design: str = "", floor: int | None = None, wall: int | Non
     return result
 
 
+def _shape_params(rect: list[float] | None, points: list[list[float]] | None, invert: bool) -> dict:
+    """add_floor's and add_water's outline: exactly one of rect or points."""
+    if points is not None:
+        require_points(points, minimum=3)
+    if rect is not None:
+        require_rect(rect)
+    require_one_of(rect=rect, points=points)
+    shape = {"rect": rect} if rect is not None else {"points": points}
+    return {"invert": invert, **shape}
+
+
 @tool()
 def add_floor(
     rect: list[float] | None = None,
@@ -3445,18 +4004,7 @@ def add_floor(
     wall_color: hex tint for that border wall.
     bevel: bevel the border wall's corners.
     """
-    if points is not None:
-        require_points(points, minimum=3)
-    if rect is not None:
-        require_rect(rect)
-    require_one_of(rect=rect, points=points)
-    params: dict = {"invert": invert}
-    if rect is not None:
-        if len(rect) != 4:
-            raise ValidationError("rect must be [x, y, w, h]")
-        params["rect"] = rect
-    else:
-        params["points"] = points
+    params = _shape_params(rect, points, invert)
     if smart_tile_id is not None:
         params["smart_tile_id"] = smart_tile_id
     if wall_asset:
@@ -3514,8 +4062,9 @@ def paint_material(
 
     points: the stroke, in woxels. One point is a single dab.
     asset: a Materials path from list_assets(category='Materials').
-    size: brush radius in mesh CELLS, 1-20. A cell is typically one tile, so
-      size 6 paints roughly twelve tiles across PER DAB. Start at 1-2 and look.
+    size: brush radius in mesh CELLS, 1-6 (larger is refused: the engine
+      throws and paints nothing). A cell is typically one tile, so size 6
+      paints roughly twelve tiles across PER DAB. Start at 1-2 and look.
     layer: which material layer to paint into, -500 to 900 by 100. Materials
       on different layers stack rather than merge. -300 and below draw UNDER
       floors (add_floor, build_room); on a floor, paint at -200 or above.
@@ -3529,8 +4078,8 @@ def paint_material(
     Each call is one undo step.
     """
     require_points(points, minimum=1)
-    if size < 1 or size > 20:
-        raise ValidationError(f"size must be between 1 and 20 cells, got {size}")
+    if size < 1 or size > 6:
+        raise ValidationError(f"size must be between 1 and 6 cells, got {size}")
     require_choice(layer, list(range(-500, 1000, 100)), "layer")
     return bridge.request(
         "paint_material",
@@ -3651,6 +4200,8 @@ def _short_trace_path(path: str) -> tuple[str, str | None]:
 DD2VTT_DOOR = "res://textures/portals/door_01.png"
 DD2VTT_WINDOW = "res://textures/portals/window_02.png"
 DD2VTT_CHECKPOINT = "import_dd2vtt"
+# The bridge's history cap (MAX_UNDO), for a bridge that does not report max_undo.
+DEFAULT_MAX_UNDO = 1000
 # Items listed back in full; past this the reply gives counts.
 DD2VTT_LIST_LIMIT = 100
 
@@ -3706,7 +4257,32 @@ def inspect_map_file(path: str, compare_to: str = "") -> dict:
         summary["warnings"].append(f"could not check which packs are installed: {unchecked}")
     if compare_to:
         summary["comparison"] = mapfile.compare(summary, read(compare_to))
-    return summary
+    return _bounded(summary)
+
+
+# Strings a pack or a map file's author chose, which reach the model as data:
+# names, authors, keywords, level labels. A 4 KB "name", or a line break and
+# then instructions, came back verbatim. Paths are never shortened,
+# since an asset path has to round-trip exactly; only control and bidi
+# characters are removed from every string.
+UNTRUSTED_TEXT_LIMIT = 120
+UNTRUSTED_KEYS = frozenset({"name", "author", "keywords", "label", "version", "built_with"})
+_BREAKS = re.compile(r"[\t\n\r]+")
+_UNSHOWN = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
+
+
+def _bounded(value: Any, key: str | None = None) -> Any:
+    """`value` with control characters removed, and named fields cut to length."""
+    if isinstance(value, dict):
+        return {k: _bounded(v, k) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_bounded(v, key) for v in value]
+    if not isinstance(value, str):
+        return value
+    text = _UNSHOWN.sub("", _BREAKS.sub(" ", value))
+    if key in UNTRUSTED_KEYS and len(text) > UNTRUSTED_TEXT_LIMIT:
+        text = text[: UNTRUSTED_TEXT_LIMIT - 1] + "\u2026"
+    return text
 
 
 def _light_blockers(objects: list) -> list[dict]:
@@ -3714,7 +4290,42 @@ def _light_blockers(objects: list) -> list[dict]:
     return [add_bounds(dict(o)) for o in objects if o.get("block_light")]
 
 
+VTT_SUFFIXES = (".dd2vtt", ".uvtt")
+
+
+def _write_json_whole(target: Path, document: Any, overwrite: bool) -> int:
+    """Write `document` as compact JSON at `target` in one step; return its size.
+
+    The temporary is an unpredictable O_EXCL name in the same folder, written
+    through its descriptor, so a planted name or symlink is never followed.
+    Without `overwrite`, a file that appeared since the caller checked is
+    refused, not replaced, and a failed write leaves nothing under the final
+    name: see `asset_packs.publish_new_file`.
+    Streamed with json.dump: the document carries the whole render in base64.
+    """
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+            size = handle.tell()
+        if overwrite:
+            os.replace(temporary, target)
+        else:
+            try:
+                publish_new_file(Path(temporary), target)
+            except FileExistsError as exc:
+                refused = f"{target} exists; pass overwrite=true to replace it"
+                raise ValidationError(refused) from exc
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+    return size
+
+
 @tool()
+@one_map
 def export_dd2vtt(
     path: str = "",
     ppi: int = 100,
@@ -3730,8 +4341,9 @@ def export_dd2vtt(
     door, open = a window, which is all a VTT can tell), lights, the ambient
     light, and an outline for each object that blocks light.
 
-    path: absolute file to write. Omitted: beside the saved map, named after
-      it. An existing file is refused unless overwrite=true.
+    path: absolute .dd2vtt or .uvtt file to write, in a folder that exists
+      (any other extension becomes .dd2vtt). Omitted: beside the saved map,
+      named after it. An existing file is refused unless overwrite=true.
     ppi: pixels per grid square in the image (Foundry's default is 100).
     grid: draw the grid into the image; VTTs usually draw their own.
 
@@ -3750,22 +4362,40 @@ def export_dd2vtt(
         if not target.is_absolute():
             raise ValidationError("path must be absolute")
     else:
-        saved = str(status.get("map_file") or "")
+        saved = map_file_path(status)
         if not saved:
             raise ValidationError("the map is not saved yet: save_map first, or pass path")
         target = Path(saved).with_suffix(".dd2vtt")
-    if target.suffix.lower() not in (".dd2vtt", ".uvtt", ".json"):
+    # Only VTT names: `.json` was kept as given, so overwrite=true could
+    # replace any JSON file the user can write, a client's config included.
+    if target.suffix.lower() not in VTT_SUFFIXES:
         target = target.with_suffix(".dd2vtt")
-    if target.exists() and not overwrite:
+    if not target.parent.is_dir():
+        raise ValidationError(f"{target.parent} is not a folder that exists; create it first")
+    if target.is_dir() or (target.exists() and not overwrite):
         raise ValidationError(f"{target} exists; pass overwrite=true to replace it")
     width, height = (int(v) for v in status.get("map_size_woxels") or [0, 0])
 
-    walls, _ = _read_all("walls", include_points=True)
-    portals, _ = _read_all("portals")
-    lights, _ = _read_all("lights")
+    # A truncated read would make a file with missing sight lines and a normal
+    # reply, so every kind must be read whole before anything renders.
+    walls, wall_cover = _read_all("walls", include_points=True)
+    portals, portal_cover = _read_all("portals")
+    lights, light_cover = _read_all("lights")
+    objects, object_cover = _read_all("objects", include_bounds=True)
+    covers = [wall_cover, portal_cover, light_cover, object_cover]
+    short = _coverage_shortfall(covers)
+    if short:
+        raise ValidationError(f"only {short} could be read, so the export would be incomplete")
+    unreadable = _unreadable_in(covers)
+    if unreadable:
+        named = ", ".join(f"{e['kind'] or 'element'} {e['id']}" for e in unreadable[:10])
+        raise ValidationError(
+            f"{len(unreadable)} element(s) hold a value Dungeondraft cannot store "
+            f"(infinite or not a number): {named}. Delete them or give them a real "
+            "position, then export again"
+        )
     for light in lights:
         _light_in_editor_units(light)
-    objects, _ = _read_all("objects", include_bounds=True)
     blockers = _light_blockers(objects)
 
     started = bridge.request(
@@ -3788,11 +4418,10 @@ def export_dd2vtt(
         ambient=status.get("ambient_light"),
         image_png=image,
     )
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
+    size = _write_json_whole(target, document, overwrite)
     return {
         "path": str(target),
-        "bytes": target.stat().st_size,
+        "bytes": size,
         "map_size_tiles": document["resolution"]["map_size"],
         "pixels_per_grid": ppi,
         "line_of_sight": len(document["line_of_sight"]),
@@ -3817,7 +4446,7 @@ def _latest_export(name: str) -> Path:
 
 @tool()
 def sample_colors(
-    points: list[list[float]],
+    points: Annotated[list[list[float]], Field(max_length=colors.MAX_POINTS)],
     dd2vtt: str = "",
     export: str = "latest",
     radius: float = 32.0,
@@ -3858,12 +4487,14 @@ def sample_colors(
     used = None
     export_ppi = None
     if export:
-        from PIL import Image as PILImage
-
+        PILImage = _pil_image()
         used = _latest_export(export)
         width_woxels, height_woxels = bridge.request("get_status").get("map_size_woxels") or [0, 0]
-        image = PILImage.open(used)
-        image.load()
+        try:
+            image = PILImage.open(used, formats=image_import.EXPORT_FORMATS)
+            image.load()
+        except (OSError, ValueError, PILImage.DecompressionBombError) as exc:
+            raise ValidationError(f"cannot read {used.name}: {exc}") from exc
         if not width_woxels or not height_woxels:
             raise ValidationError("open a map first")
         if abs(image.width / image.height - width_woxels / height_woxels) > 0.01:
@@ -3967,6 +4598,25 @@ def import_dd2vtt(
         "blocker_count": len(planned.blockers),
         "outside_region": {k: v for k, v in planned.skipped.items() if v},
     }
+    if planned.lights_without_range:
+        preview["lights_not_built"] = {
+            "count": planned.lights_without_range,
+            "reason": "range 0 or below in the export; Dungeondraft cannot draw a light "
+            "without a range. Add them with add_light if the user wants them",
+        }
+    # One history step per wall, portal and light. Past max_undo the oldest,
+    # the import's own checkpoint among them, would be evicted.
+    steps = len(planned.walls) + len(planned.portals) + len(planned.lights) + bool(planned.ambient)
+    max_undo = int(status.get("max_undo") or DEFAULT_MAX_UNDO)
+    preview["undo_steps"] = steps
+    too_many = None
+    if steps > max_undo:
+        too_many = (
+            f"this import is {steps} undo steps, past the {max_undo} history keeps, so "
+            "rollback_checkpoint could not undo it; import it in parts with walls=false, "
+            "portals=false or lights=false"
+        )
+        preview["undo_steps_warning"] = too_many
     counts = status.get("counts") or {}
     if any(counts.get(kind) for kind in ("walls", "portals", "lights", "objects")):
         preview["warning"] = (
@@ -3976,90 +4626,126 @@ def import_dd2vtt(
     if not confirm:
         preview["next"] = "show the user this plan, then call again with confirm=true"
         return preview
-    if current != tiles:
-        if not resize:
-            return {
-                **preview,
-                "conflict": f"the map is {current[0]}x{current[1]} tiles and the export "
-                f"{tiles[0]}x{tiles[1]}; pass resize=true or open a map of that size",
-            }
-        set_map_size(tiles[0], tiles[1])
-        preview.update(resized_from=current, map_tiles=tiles, size_matches=True)
+    if too_many:
+        return {**preview, "refused": too_many}
+    # Every edit must reach the map read above; a map opened part-way starts
+    # another bridge instance, which refuses pinned requests.
+    with bridge.pinned(status.get("bridge_instance")):
+        # Before the resize, so a refused checkpoint leaves the map as it was.
+        bridge.request("checkpoint", label=DD2VTT_CHECKPOINT)
+        if current != tiles:
+            if not resize:
+                return {
+                    **preview,
+                    "conflict": f"the map is {current[0]}x{current[1]} tiles and the export "
+                    f"{tiles[0]}x{tiles[1]}; pass resize=true or open a map of that size",
+                }
+            set_map_size(tiles[0], tiles[1])
+            preview.update(resized_from=current, map_tiles=tiles, size_matches=True)
 
-    bridge.request("checkpoint", label=DD2VTT_CHECKPOINT)
-    failures: list[str] = []
+        failures: list[str] = []
+        failure_counts: dict[str, int] = {}
+        stopped = ""
 
-    def attempt(kind: str, call: Callable[..., dict], *args: Any, **kwargs: Any) -> int | None:
-        try:
-            created = call(*args, **kwargs)
-        except (BridgeCommandError, ValidationError) as exc:
-            if len(failures) < DD2VTT_LIST_LIMIT:
-                failures.append(f"{kind}: {exc}")
-            return None
-        return created.get("id") if isinstance(created, dict) else None
+        def attempt(kind: str, call: Callable[..., dict], *args: Any, **kwargs: Any) -> int | None:
+            nonlocal stopped
+            if stopped:
+                return None
+            try:
+                created = call(*args, **kwargs)
+            except (BridgeUnavailableError, MapReplacedError) as exc:
+                # Without the bridge, or with another map open, nothing else
+                # can be built here; report what was.
+                stopped = f"{kind}: {exc}"
+                return None
+            except (BridgeCommandError, ValidationError) as exc:
+                failure_counts[kind] = failure_counts.get(kind, 0) + 1
+                if len(failures) < DD2VTT_LIST_LIMIT:
+                    failures.append(f"{kind}: {exc}")
+                return None
+            return created.get("id") if isinstance(created, dict) else None
 
-    wall_ids = [
-        attempt(
-            "wall",
-            draw_wall,
-            w["points"],
-            asset=wall_asset,
-            loop=w["loop"],
-            color=wall_color,
-            snap="none",
-        )
-        for w in planned.walls
-    ]
-    portal_ids = [
-        attempt(
-            "portal",
-            add_portal,
-            portal_asset if p["closed"] else window_asset,
-            x=p["position"][0],
-            y=p["position"][1],
-            closed=p["closed"],
-            radius=p["radius"],
-            mount="free" if p["freestanding"] else "wall",
-            snap_max=64.0,
-            rotation=p["rotation"],
-            snap="none",
-        )
-        for p in planned.portals
-    ]
-    light_ids = [
-        attempt(
-            "light",
-            add_light,
-            x=light["position"][0],
-            y=light["position"][1],
-            color=light["color"],
-            energy=light["energy"],
-            range=light["range"],
-            shadows=light["shadows"],
-            snap="none",
-        )
-        for light in planned.lights
-    ]
-    if planned.ambient:
-        attempt("ambient", set_ambient_light, planned.ambient)
-    result: dict[str, Any] = {
-        **preview,
-        "changed": True,
-        "checkpoint": DD2VTT_CHECKPOINT,
-        "wall_ids": [i for i in wall_ids if i is not None],
-        "portal_ids": [i for i in portal_ids if i is not None],
-        "light_ids": [i for i in light_ids if i is not None],
-        "failures": failures,
-    }
-    if trace and export.image_span is not None:
-        try:
-            image, scale = uvtt.write_trace_image(export, _capture_root())
-            _prune_traces()
-            result["trace"] = set_trace_image(str(image), scale=scale, opacity=0.5, center=True)
-        except uvtt.UvttError as exc:
-            result["trace"] = {"error": str(exc)}
-    result.pop("next", None)
-    return result
+        wall_ids = [
+            attempt(
+                "wall",
+                draw_wall,
+                w["points"],
+                asset=wall_asset,
+                loop=w["loop"],
+                color=wall_color,
+                snap="none",
+            )
+            for w in planned.walls
+        ]
+        portal_ids = [
+            attempt(
+                "portal",
+                add_portal,
+                portal_asset if p["closed"] else window_asset,
+                x=p["position"][0],
+                y=p["position"][1],
+                closed=p["closed"],
+                radius=p["radius"],
+                mount="free" if p["freestanding"] else "wall",
+                snap_max=64.0,
+                rotation=p["rotation"],
+                snap="none",
+            )
+            for p in planned.portals
+        ]
+        light_ids = [
+            attempt(
+                "light",
+                add_light,
+                x=light["position"][0],
+                y=light["position"][1],
+                color=light["color"],
+                energy=light["energy"],
+                range=light["range"],
+                shadows=light["shadows"],
+                snap="none",
+            )
+            for light in planned.lights
+        ]
+        if planned.ambient:
+            attempt("ambient", set_ambient_light, planned.ambient)
+        result: dict[str, Any] = {
+            **preview,
+            "changed": True,
+            "checkpoint": DD2VTT_CHECKPOINT,
+            "wall_ids": [i for i in wall_ids if i is not None],
+            "portal_ids": [i for i in portal_ids if i is not None],
+            "light_ids": [i for i in light_ids if i is not None],
+            "failures": failures,
+        }
+        if failure_counts:
+            # The list stops at DD2VTT_LIST_LIMIT; a pause or a save refuses
+            # every item left, so say how many of each kind were not built.
+            result["failure_counts"] = failure_counts
+            result["changed"] = "partial"
+            result["next"] = (
+                f"{sum(failure_counts.values())} item(s) were refused and are not on the "
+                f"map; read `failures`. rollback_checkpoint('{DD2VTT_CHECKPOINT}') removes "
+                "what was built, so the import can be run again once the cause is gone."
+            )
+        if stopped:
+            result["changed"] = "partial"
+            result["stopped"] = stopped
+            result["next"] = (
+                "the import stopped part-way: the bridge stopped answering, or another map "
+                "was opened (read `stopped`). Call get_status to see which map is open and "
+                f"what is on it; on the import's map, rollback_checkpoint('{DD2VTT_CHECKPOINT}') "
+                "removes what was built. Do not import again on top of it."
+            )
+        elif trace and export.image_span is not None:
+            try:
+                image, scale = uvtt.write_trace_image(export, _capture_root())
+                _prune_traces()
+                result["trace"] = set_trace_image(str(image), scale=scale, opacity=0.5, center=True)
+            except (uvtt.UvttError, DungeondraftMCPError) as exc:
+                # Every edit has been made; losing their ids would invite a re-import.
+                result["trace"] = {"error": str(exc)}
+        return result
 
 
 @tool()
@@ -4203,8 +4889,6 @@ def get_terrain(
         require_rect(rect)
     params: dict = {"samples": samples}
     if rect is not None:
-        if len(rect) != 4:
-            raise ValidationError("rect must be [x, y, w, h]")
         params["rect"] = rect
     if render:
         params["render"] = True
@@ -4241,7 +4925,7 @@ def fill_terrain(slot: int = 0, asset: str = "") -> dict:
 @tool()
 def fill_region(
     rect: list[float] | None = None,
-    points: list[list[float]] | None = None,
+    points: Annotated[list[list[float]] | None, Field(max_length=2000)] = None,
     slot: int = 0,
     asset: str = "",
     rate: float = 1.0,
@@ -4250,7 +4934,8 @@ def fill_region(
 
     Unlike fill_terrain (whole level), this paints inside a shape. Provide ONE of:
       rect: [x, y, w, h] axis-aligned rectangle, or
-      points: [[x,y], ...] a polygon (>= 3 points).
+      points: [[x,y], ...] a polygon (3 to 2000 points). Split a larger outline
+        into polygons that share edges; a shared edge paints each pixel once.
     asset: optional Terrain asset to assign to the slot first.
     rate: paint strength 0..1 (1 = fully replace). Undoable via undo().
     """
@@ -4286,6 +4971,10 @@ def paint_terrain(
     to assign to the slot first (else set it with set_terrain_slot). Undoable.
     For a hard-edged region instead of a brush, use fill_region.
     """
+    require_finite(x, "x")
+    require_finite(y, "y")
+    require_positive(radius, "radius")
+    require_finite(rate, "rate")
     require_choice(slot, list(range(8)), "slot")
     params: dict = {"slot": slot, "radius": radius, "rate": rate}
     if x is not None:
@@ -4376,7 +5065,7 @@ def dig_cave(
     (rasterized as a constant-width ribbon, like paint_path). radius: half-width
     in woxels (default 256 = ~1 tile). dig: True carves open cave; False fills it
     back to rock. ground_color / wall_color: optional cave floor/wall tints
-    ("#rrggbb" or [r,g,b]). texture: optional Caves floor asset (see
+    ("#rrggbb"). texture: optional Caves floor asset (see
     list_assets(category="Caves")). The mesh rebuilds automatically.
     """
     # One point is a single circular chamber — documented three lines above,
@@ -4418,21 +5107,7 @@ def add_water(
     level's existing water shares one style (set_water_style), new water takes
     it too and the response says `matched_level_style`.
     """
-    if points is not None:
-        require_points(points, minimum=3)
-    if rect is not None:
-        require_rect(rect)
-    require_one_of(rect=rect, points=points)
-    params: dict = {"invert": invert}
-    if rect is not None:
-        if len(rect) != 4:
-            raise ValidationError("rect must be [x, y, w, h]")
-        params["rect"] = rect
-    if points is not None:
-        if len(points) < 3:
-            raise ValidationError("points needs at least 3 [x, y] pairs to enclose an area")
-        params["points"] = points
-    return bridge.request("add_water", **params)
+    return bridge.request("add_water", **_shape_params(rect, points, invert))
 
 
 @tool()
@@ -4515,6 +5190,9 @@ def place_prefab(
         raise ValidationError("name is required; call list_prefabs first")
     if (x is None) != (y is None):
         raise ValidationError("pass both x and y, or neither")
+    require_finite(x, "x")
+    require_finite(y, "y")
+    require_finite(rotation, "rotation")
     grid, snap_info = _snap_grid(snap, snapping.VANILLA_TILE)
     x, y = _snap_xy(grid, x, y)
     params: dict = {"name": name}
@@ -4674,17 +5352,34 @@ def save_map(filename: str = "", overwrite: bool = False, wait: bool = True) -> 
     # raises saves_seen, so the number this save has to beat is the one that
     # was true when it started.
     saves_before = -1
+    saving: int | None = None
     if wait:
-        saves_before = int((bridge.request("get_status").get("saving") or {}).get("saves_seen", 0))
+        status = bridge.request("get_status")
+        saves_before = int((status.get("saving") or {}).get("saves_seen", 0))
+        saving = status.get("bridge_instance")
     started = bridge.request("save_map", **params)
     if not wait or started.get("started") is False:
         return started
+    replaced = _replaced(saving, bridge.last_instance)
+    if replaced:
+        # The user opened another map between the two calls and the save went
+        # to it. That bridge counts its own saves, from zero.
+        saves_before, saving = 0, bridge.last_instance
     settled = _wait_for_save(
         expected_path=str(started.get("path") or ""),
         saves_before=saves_before,
         strict=False,
+        instance=saving,
     )
-    return {**started, **settled, "in_flight": bool(settled.get("in_flight"))}
+    reply = {**started, **settled, "in_flight": bool(settled.get("in_flight"))}
+    if replaced:
+        reply["map_replaced"] = True
+        reply["map_replaced_note"] = (
+            "another map was opened in Dungeondraft just before this save, so THAT map "
+            f"was saved ({started.get('path') or 'its own file'}); the map open before it "
+            "was not saved by this call. Tell the user, and check get_status before editing."
+        )
+    return reply
 
 
 @tool()
@@ -4717,12 +5412,44 @@ def set_save_directory(path: str) -> dict:
     return bridge.request("set_save_directory", path=path)
 
 
+class UnsavedEditsError(BridgeCommandError):
+    """open_map was refused: the open map has bridge edits since its last save."""
+
+
+UNSAVED_ADVICE = (
+    "This is the user's decision, not yours: tell them those edits would be "
+    "lost. Call save_map first to keep them, or call open_map again with "
+    "discard_unsaved=true only if the user agrees to lose them."
+)
+
+
+def _send_open(path: str, discard_unsaved: bool = False) -> dict:
+    """Ask the bridge to open `path`; never discard unsaved edits unasked.
+
+    The bridge refuses while the open map has edits made through it since the
+    last finished save, unless `discard_unsaved` is sent. That refusal comes
+    back as UnsavedEditsError with what to do next; nothing is saved or
+    discarded here.
+    """
+    params: dict[str, Any] = {"path": path}
+    if discard_unsaved:
+        params["discard_unsaved"] = True
+    try:
+        return bridge.request("open_map", **params)
+    except BridgeCommandError as exc:
+        if "discard_unsaved" not in str(exc):
+            raise
+        raise UnsavedEditsError(f"{exc} {UNSAVED_ADVICE}", cmd=exc.cmd, params=exc.params) from exc
+
+
 @tool()
-def open_map(path: str, wait: bool = True) -> dict:
+def open_map(path: str, wait: bool = True, discard_unsaved: bool = False) -> dict:
     """Open a .dungeondraft_map file, replacing whatever is currently open.
 
-    Any unsaved work in the current map is lost — call save_map first if it
-    matters.
+    Refused while the open map has edits made through the bridge since its
+    last save; the error says so. Then save_map first, or, only after the user
+    agrees to lose those edits, pass discard_unsaved=true. Edits made by hand
+    in Dungeondraft are not counted, so ask before opening over their work.
 
     Loading is asynchronous AND it restarts the bridge: mods load after the map
     does, so the bridge briefly stops answering and can come back on another
@@ -4738,20 +5465,43 @@ def open_map(path: str, wait: bool = True) -> dict:
     """
     if not path:
         raise ValidationError("path is required")
-    before = _status_before_open() if wait else {}
-    accepted = bridge.request("open_map", path=path)
+    # A bridge that names itself on every reply makes the reading before the
+    # open unnecessary: the open's own reply says which instance to outlast.
+    before = _status_before_open() if wait and not bridge.reports_instance else {}
+    accepted = _send_open(path, discard_unsaved)
     _forget_scattered()
     if not wait:
         return accepted
-    return {**accepted, **_wait_for_map(path, previous=before)}
+    return {**accepted, **_wait_for_map(path, previous=_opened_by(before))}
 
 
 def _status_before_open() -> dict:
     """The bridge answering now, so the wait can tell its replacement apart."""
     try:
         return bridge.request("get_status")
-    except BridgeUnavailableError:
+    except DungeondraftMCPError:
+        # Unreachable or untrusted alike: open_map's own request says which.
         return {}
+
+
+def _opened_by(before: dict) -> dict:
+    """`before`, or the instance that just accepted an open, when it said.
+
+    The accepting reply is the better witness: a map the user opened between
+    an earlier reading and the open would otherwise pass for the new one.
+    """
+    accepted_by = bridge.last_instance
+    return before if accepted_by is None else {**before, "bridge_instance": accepted_by}
+
+
+def _replaced(pinned: int | None, now: int | None) -> bool:
+    """Did a different bridge instance answer than the one `pinned` names?
+
+    Every map load and mod reload starts a new instance. Unknown on either
+    side (a bridge older than 1.5.0 reports it only in ping and get_status)
+    is never a change.
+    """
+    return pinned is not None and now is not None and now != pinned
 
 
 def _is_fresh_instance(status: dict, previous: dict) -> bool:
@@ -4759,13 +5509,13 @@ def _is_fresh_instance(status: dict, previous: dict) -> bool:
 
     Every map load starts a new bridge instance, and for a moment the old one
     still answers with the NEW map_file but the OLD map's counts and size —
-    twice measured building UAT fixtures (2026-09-20): a blank map reported
+    twice measured building live test fixtures (2026-09-20): a blank map reported
     `walls: 7`, and later 50 objects and 9 portals, while get_status a moment
     later showed zeros. So the file path cannot settle it. The instance can.
     """
     was, now = previous.get("bridge_instance"), status.get("bridge_instance")
     if was is not None and now is not None:
-        return now != was
+        return _replaced(was, now)
     # A bridge too old to report its instance: a freshly loaded one has made no
     # edits, so a reading that carries history belongs to the one being replaced.
     return not (status.get("undo_depth") or status.get("redo_depth"))
@@ -4794,12 +5544,14 @@ def _wait_for_map(path: str, timeout: float = 60.0, previous: dict | None = None
     sent; see _is_fresh_instance for why the path alone is not enough.
     """
     previous = previous or {}
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
     status: dict = {}
     unreachable: str = ""
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         try:
-            status = bridge.request("get_status")
+            # Unpinned, as in _wait_for_save: the new map's bridge answers this.
+            with bridge.pinned(None):
+                status = bridge.request("get_status")
         except BridgeUnavailableError as exc:
             # Expected: the bridge goes away with the old map and comes back
             # with the new one, possibly on another port. BridgeClient
@@ -4857,6 +5609,8 @@ def move_element(id: int, x: float, y: float, snap: str = "") -> dict:
     snap: 'none', 'grid' or 'auto'; see get_snap_settings. Detail placed by
     scatter_objects stays loose unless you pass snap.
     """
+    require_finite(x, "x")
+    require_finite(y, "y")
     grid, snap_info = _move_snap(snap, [id], snapping.VANILLA_TILE)
     x, y = _snap_xy(grid, x, y)
     return _with_snap(bridge.request("move_element", id=id, x=x, y=y), snap_info)
@@ -4867,7 +5621,7 @@ MOVE_ELEMENTS_LIMIT = 1000
 
 @tool()
 def move_elements(
-    ids: list[int],
+    ids: Annotated[list[int], Field(max_length=MOVE_ELEMENTS_LIMIT)],
     dx: float,
     dy: float,
     rotation: float = 0.0,
@@ -4955,6 +5709,9 @@ def modify_object(
     A LIGHT takes color, energy, range and shadows (as add_light), and they do
     change after placement; nothing else applies to it.
     """
+    if scale is not None:
+        require_positive(scale, "scale")
+    require_finite(rotation, "rotation")
     require_hex_color(color, "color")
     require_finite(energy, "energy")
     require_finite(range, "range")
@@ -4973,8 +5730,6 @@ def modify_object(
         params["rotation"] = rotation
     if color:
         params["color"] = color
-    if modulate:
-        params["modulate"] = modulate
     if shadow is not None:
         params["shadow"] = shadow
     if layer is not None:
@@ -4990,9 +5745,18 @@ def modify_object(
     return _light_in_editor_units(bridge.request("modify_object", **params))
 
 
+def _require_element_ids(ids: list[int]) -> None:
+    """One batch of element ids: 1 to BATCH_LIMIT nonnegative integers."""
+    if not ids or len(ids) > BATCH_LIMIT:
+        raise ValidationError(f"ids must list 1 to {BATCH_LIMIT} elements")
+    for ident in ids:
+        if isinstance(ident, bool) or not isinstance(ident, int) or ident < 0:
+            raise ValidationError(f"element ids must be nonnegative integers, got {ident!r}")
+
+
 @tool()
 def set_soft_shadow(
-    ids: list[int],
+    ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)],
     enabled: bool = True,
     opacity: Annotated[float | None, Field(ge=0, le=2)] = None,
     offset: Annotated[list[float] | None, Field(min_length=2, max_length=2)] = None,
@@ -5013,13 +5777,11 @@ def set_soft_shadow(
     lists an element's soft_shadow keys once it has one; an unknown key is
     refused. Prefer a modest offset (20-60) and opacity (0.4-0.8).
     """
-    if not ids or len(ids) > BATCH_LIMIT:
-        raise ValidationError(f"ids must list 1 to {BATCH_LIMIT} elements")
-    for ident in ids:
-        if isinstance(ident, bool) or not isinstance(ident, int) or ident < 0:
-            raise ValidationError(f"element ids must be nonnegative integers, got {ident!r}")
-    if color is not None and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
-        raise ValidationError("color must be '#rrggbb'")
+    _require_element_ids(ids)
+    if color is not None:
+        require_hex_color(color, "color")
+        if not color:  # "" means a default elsewhere; a shadow has none to name
+            raise ValidationError("color must be '#rrggbb', got ''")
     if offset is not None:
         require_finite(offset[0], "offset[0]")
         require_finite(offset[1], "offset[1]")
@@ -5038,7 +5800,7 @@ def set_soft_shadow(
 
 @tool()
 def set_animated_door(
-    ids: list[int],
+    ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)],
     enabled: bool | None = None,
     hinge: str | None = None,
     swing: str | None = None,
@@ -5073,11 +5835,7 @@ def set_animated_door(
     One undo step for all ids; all are checked before any changes.
     get_element(id) reports animated_door. duplicate_object copies it.
     """
-    if not ids or len(ids) > BATCH_LIMIT:
-        raise ValidationError(f"ids must list 1 to {BATCH_LIMIT} elements")
-    for ident in ids:
-        if isinstance(ident, bool) or not isinstance(ident, int) or ident < 0:
-            raise ValidationError(f"element ids must be nonnegative integers, got {ident!r}")
+    _require_element_ids(ids)
     params: dict[str, Any] = {"ids": ids}
     for name, value, allowed in (
         ("hinge", hinge, ["a", "b"]),
@@ -5117,6 +5875,8 @@ def duplicate_object(id: int, dx: float = 64.0, dy: float = 0.0, snap: str = "")
 
     snap: rounds dx, dy to the nearest whole grid steps; see get_snap_settings.
     """
+    require_finite(dx, "dx")
+    require_finite(dy, "dy")
     grid, snap_info = _snap_grid(snap)
     dx, dy = _snap_delta(grid, dx, dy)
     return _with_snap(bridge.request("duplicate_object", id=id, dx=dx, dy=dy), snap_info)
@@ -5144,7 +5904,7 @@ def delete_element(id: int) -> dict:
 
 
 @tool()
-def delete_elements(ids: list[int]) -> dict:
+def delete_elements(ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)]) -> dict:
     """Delete many elements in ONE call and ONE undo step. Reversible with undo().
 
     Deleting one at a time costs a call and an undo slot each, and a large group
@@ -5159,13 +5919,7 @@ def delete_elements(ids: list[int]) -> dict:
     unknown the batch changes nothing and names it, rather than leaving you to
     work out how far it got.
     """
-    if not ids:
-        raise ValidationError("ids must not be empty")
-    if len(ids) > BATCH_LIMIT:
-        raise ValidationError(f"ids is capped at {BATCH_LIMIT} per call")
-    for ident in ids:
-        if isinstance(ident, bool) or not isinstance(ident, int) or ident < 0:
-            raise ValidationError(f"element ids must be nonnegative integers, got {ident!r}")
+    _require_element_ids(ids)
     return bridge.request("delete_elements", ids=list(ids))
 
 
@@ -5215,8 +5969,9 @@ def set_map_size(
     return bridge.request("set_map_size", width=width, height=height)
 
 
-def _all_elements(kind: str) -> list[dict]:
-    """Every element of one kind on the current level, across list_elements pages."""
+def _all_elements(kind: str) -> tuple[list[dict], list[dict]]:
+    """Every element of one kind on the current level, across list_elements pages,
+    and those set aside because a number of theirs came back null."""
     found: list[dict] = []
     while True:
         page = list_elements(
@@ -5224,7 +5979,15 @@ def _all_elements(kind: str) -> list[dict]:
         )
         found.extend(page.get("elements", []))
         if not page.get("truncated") or not page.get("elements"):
-            return found
+            return _set_aside_unreadable(found)
+
+
+# How long crop_map waits for the bridge to answer get_status after a resize
+# it sent went unanswered. A shifting resize re-cuts every level's rasters.
+CROP_SETTLE_SECONDS = 30.0
+# Crops this process started and did not see through, by map file. A retry of
+# the same window on a map already at its size is refused.
+_UNFINISHED_CROPS: dict[str, dict] = {}
 
 
 @tool()
@@ -5246,15 +6009,38 @@ def crop_map(
 
     confirm=true saves the map and copies the file beside it (`backup`), since
     a crop cannot be undone, then crops through Dungeondraft's own resize and
-    deletes what was outside as one undo step. Earlier undo history is
-    cleared, because every element moved. Only the current level is cleaned
-    of what lies outside; every level is cropped.
+    deletes what was outside, one undo step per 100 (`undo_steps`). Earlier
+    undo history is cleared, because every element moved. If a step fails the
+    reply says `changed: "partial"` or `"unknown"` with what is left: follow
+    its `next`, never just call crop_map again. Only the current level is
+    cleaned of what lies outside; every level is cropped.
     """
     if any(isinstance(v, bool) for v in rect):
         raise ValidationError("rect is [x, y, w, h] in whole tiles")
-    x, y, w, h = (int(v) for v in rect)
     status = get_status()
+    # Every reading and edit below must reach the map read here: a map opened
+    # part-way starts another bridge instance, which refuses pinned requests.
+    with bridge.pinned(status.get("bridge_instance")):
+        return _crop_map(rect, confirm, status)
+
+
+def _crop_map(rect: list[int], confirm: bool, status: dict) -> dict:
+    x, y, w, h = (int(v) for v in rect)
     width, height = (int(v) // cropping.WOXELS_PER_TILE for v in status["map_size_woxels"])
+    earlier = _UNFINISHED_CROPS.get(map_file_path(status))
+    if earlier and earlier["rect"] == [x, y, w, h] and [width, height] == earlier["size_tiles"]:
+        # The natural retry after a timeout. Checked against the cropped map,
+        # the same window either no longer fits (a puzzling refusal) or, at
+        # the origin, does nothing; neither tells the model the crop applied.
+        return {
+            "changed": False,
+            "refused": (
+                f"this map is already {width}x{height} tiles: the earlier crop to {rect} "
+                "applied. Delete what it left outside with delete_elements instead; to crop "
+                "this smaller map further, pass a different rect"
+            ),
+            "earlier": earlier,
+        }
     if x < 0 or y < 0 or w <= 0 or h <= 0 or x + w > width or y + h > height:
         raise ValidationError(
             f"rect {rect} must lie inside the {width}x{height}-tile map, with w and h above 0"
@@ -5266,7 +6052,9 @@ def crop_map(
     if not (low <= w <= high and low <= h <= high):
         raise ValidationError(f"the cropped map must be {low} to {high} tiles on each side")
     window = cropping.window_woxels((x, y, w, h))
-    found = cropping.classify({kind: _all_elements(kind) for kind in cropping.KINDS}, window)
+    read = {kind: _all_elements(kind) for kind in cropping.KINDS}
+    found = cropping.classify({kind: usable for kind, (usable, _) in read.items()}, window)
+    unreadable = [e for _, aside in read.values() for e in aside]
     outside = [i for ids in found["outside"].values() for i in ids]
     levels = list_levels().get("levels", [])
     preview = {
@@ -5276,6 +6064,9 @@ def crop_map(
         "content_shift_woxels": [-x * cropping.WOXELS_PER_TILE, -y * cropping.WOXELS_PER_TILE],
         **found,
     }
+    if unreadable:
+        # Not classified, so neither deleted nor kept knowingly: say so.
+        preview["unreadable_elements"] = unreadable
     if len(levels) > 1:
         preview["levels_note"] = (
             "every level is cropped; only the current level is cleaned of what lies outside"
@@ -5284,9 +6075,10 @@ def crop_map(
         preview["next"] = "show the user this window; with their agreement, call with confirm=true"
         return preview
 
-    map_file = str(status.get("map_file") or "")
+    map_file = map_file_path(status)
     if not map_file:
         return {**preview, "refused": "save the map first (save_map with a filename)"}
+    _UNFINISHED_CROPS.pop(map_file, None)
     saved = save_map()
     if not saved.get("completed"):
         return {**preview, "refused": "the map did not save, so nothing was cropped", "save": saved}
@@ -5294,23 +6086,117 @@ def crop_map(
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup = source.with_name(f"{source.stem}.before-crop-{stamp}{source.suffix}")
     shutil.copy2(source, backup)
-    resized = bridge.request("set_map_size", width=w, height=h, left=-x, top=-y)
+    preview["backup"] = str(backup)
+    shown = {k: v for k, v in preview.items() if k != "outside"}
+
+    def unfinished(reply: dict, remaining: dict) -> dict:
+        """Remember a crop that did not see itself through, and report it."""
+        _UNFINISHED_CROPS[map_file] = {
+            "rect": [x, y, w, h],
+            "size_tiles": [w, h],
+            "backup": str(backup),
+            "remaining_outside": remaining,
+        }
+        return {**reply, "remaining_outside": remaining}
+
+    try:
+        resized = bridge.request("set_map_size", width=w, height=h, left=-x, top=-y)
+    except BridgeUnavailableError as exc:
+        if exc.last_command is None:
+            raise
+        # Sent, then no answer: Dungeondraft may still be resizing. Ask what
+        # size the map is now rather than guessing, and never send it again.
+        now = _settled_map_tiles(CROP_SETTLE_SECONDS)
+        if now == [width, height]:
+            return {
+                **preview,
+                "refused": f"the resize did not answer and the map did not change ({exc})",
+            }
+        if now != [w, h]:
+            return unfinished(
+                {
+                    **shown,
+                    "changed": "unknown",
+                    "error": str(exc),
+                    "next": (
+                        "the resize was sent but not confirmed. Call get_status: if map_size "
+                        f"is {w}x{h} tiles the crop applied, so delete remaining_outside with "
+                        "delete_elements; if it is unchanged, nothing was cropped. Do not call "
+                        "crop_map again with this rect until you have checked."
+                    ),
+                },
+                found["outside"],
+            )
+        resized = {"confirmed_by": "get_status", "error": str(exc)}
+    except BridgeCommandError as exc:
+        # A pause, a save in flight or another map opened since the save is
+        # refused before anything runs. The bridge also reports two failures
+        # only after resizing (the size did not take; a level's terrain did
+        # not follow), so ask what size the map is before saying nothing changed.
+        replaced = isinstance(exc, MapReplacedError)
+        now = None if replaced else _settled_map_tiles(CROP_SETTLE_SECONDS)
+        if replaced or now == [width, height]:
+            # The backup stays, named.
+            return {**preview, "refused": f"the resize was refused, so nothing was cropped: {exc}"}
+        return unfinished(
+            {
+                **shown,
+                "changed": "unknown" if now is None else "partial",
+                "error": str(exc),
+                "next": (
+                    "the resize failed after it had started, so the map may be part-way "
+                    "cropped (read `error`; get_status has its size now). Nothing outside "
+                    "the window was deleted. Tell the user, and do not save over the map's "
+                    f"file: {backup} is the map as it was before the crop, and reopening it "
+                    "starts again."
+                ),
+            },
+            found["outside"],
+        )
     deleted: list[int] = []
-    for start in range(0, len(outside), BATCH_LIMIT):
-        chunk = outside[start : start + BATCH_LIMIT]
-        delete_elements(chunk)
-        deleted.extend(chunk)
+    error = None
+    try:
+        for start in range(0, len(outside), BATCH_LIMIT):
+            chunk = outside[start : start + BATCH_LIMIT]
+            delete_elements(chunk)
+            deleted.extend(chunk)
+    except DungeondraftMCPError as exc:
+        error = str(exc)
     reply = {
-        **preview,
+        **shown,
         "changed": True,
-        "backup": str(backup),
         "resize": resized,
         "deleted": len(deleted),
         "undo_steps": -(-len(deleted) // BATCH_LIMIT),
+        "deleted_ids": found["outside"],
     }
-    reply.pop("outside")
-    reply["deleted_ids"] = found["outside"]
-    return reply
+    if error is None:
+        return reply
+    # The crop itself stands; say exactly what is still left outside.
+    gone = set(deleted)
+    remaining = {
+        kind: left
+        for kind, ids in found["outside"].items()
+        if (left := [i for i in ids if i not in gone])
+    }
+    reply.update(changed="partial", error=error, deleted_ids=deleted)
+    return unfinished(reply, remaining)
+
+
+def _settled_map_tiles(seconds: float) -> list[int] | None:
+    """The map's size in tiles once the bridge answers again, or None."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            size = get_status().get("map_size_woxels") or []
+            return [int(v) // cropping.WOXELS_PER_TILE for v in size]
+        except MapReplacedError:
+            # Another map is open: this one's size can no longer be read.
+            return None
+        except BridgeUnavailableError:
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
 
 
 @tool()
@@ -5341,9 +6227,9 @@ def _shown(image: Image, path: str, what: str) -> list[Image | str]:
     """The image for the model, and where the file is for the person.
 
     A client shows an MCP image to the model but typically folds it inside the
-    tool call, so "show me" is answered by a description the user cannot check
+    tool call, so \"show me\" is answered by a description the user cannot check
     unless they expand the call. Naming the saved file lets the model hand it
-    over. Found in the first Claude UAT run of C2 (2026-09-21).
+    over.
     """
     return [
         image,
@@ -5387,7 +6273,25 @@ def _aim_camera(
             params["x"], params["y"] = center
         if tiles_across is not None:
             params["zoom"] = tiles_across * WOXELS_PER_TILE / width
-    return bridge.request("set_camera", **params)
+    moved = bridge.request("set_camera", **params)
+    needed = params.get("zoom")
+    if needed is None:
+        return moved
+    # Dungeondraft zooms in fixed levels, and set_camera takes the nearest one,
+    # which can be closer in than asked. Ask a little wider until the whole
+    # area fits; the cap ends it where even the widest level does not.
+    asked = needed
+    while moved.get("zoom", needed) < needed * 0.999 and asked < needed * _WIDEST_ASK:
+        asked *= _WIDER_STEP
+        moved = bridge.request("set_camera", **{**params, "zoom": asked})
+    return moved
+
+
+# Each step is smaller than the gap between the points where the nearest level
+# changes, so no level is passed over. Three times covers a gap of 9x between
+# neighbouring levels; Dungeondraft's widest is 2.5x.
+_WIDER_STEP = 1.15
+_WIDEST_ASK = 3.0
 
 
 @tool()
@@ -5420,7 +6324,8 @@ def screenshot(
     Or aim in the same call: rect=[x, y, w, h] frames that area (woxels; the
     longer side fits), or center=[x, y] with tiles_across=N looks at N tiles
     of width around a point. Either alone keeps the other's current value.
-    The camera stays there afterwards.
+    Zoom moves in fixed steps, so the view may show more than asked, not less
+    (up to the widest zoom). The camera stays there afterwards.
 
     max_px: shrink the image's long edge to this before returning it. Omit for
       the full capture. Worth setting when you are checking placement or
@@ -5429,7 +6334,8 @@ def screenshot(
 
     The result also names the saved file, at full resolution. The user does not
     see the image you receive, so when they ask to see the map, give them that
-    path. Captures are kept until newer ones replace them (20 by default).
+    path. Captures are kept until newer ones replace them (20 by default;
+    exports are counted separately).
     """
     _require_max_px(max_px)
     aimed = _aim_camera(rect, center, tiles_across)
@@ -5437,7 +6343,7 @@ def screenshot(
     res = bridge.request("screenshot", name=name)
     path = _capture_path(res.get("path"), name)
     data = _wait_for_file(path)
-    _prune_captures()
+    _prune_captures(returning=path)
     shown = _shown(
         Image(data=_downscale(data, max_px, "png"), format="png"), str(path), "Screenshot"
     )
@@ -5519,7 +6425,7 @@ def _export_image(status: dict, max_px: int | None = None) -> list[Image | str]:
     # it within one blocking frame; decoding still proves the bytes are whole.
     path = _capture_path(status.get("path"))
     data = _wait_for_file(path, timeout=10.0)
-    _prune_captures()
+    _prune_captures(returning=path)
     fmt = "jpeg" if ext in ("jpg", "jpeg") else ext
     # The file on disk keeps the resolution that was asked for; only the copy
     # handed to the model is shrunk, so a delivery render stays deliverable.
@@ -5650,6 +6556,10 @@ def set_camera(
     zoom_label in the reply is the zoom the editor's zoom menu then shows.
     Follow with screenshot() to see the framed view.
     """
+    require_finite(x, "x")
+    require_finite(y, "y")
+    if zoom is not None:
+        require_positive(zoom, "zoom")
     params: dict = {}
     if x is not None:
         params["x"] = x
@@ -5670,6 +6580,7 @@ def focus_element(id: int, zoom: float | None = None) -> dict:
     """
     params: dict = {"id": id}
     if zoom is not None:
+        require_positive(zoom, "zoom")
         params["zoom"] = zoom
     return bridge.request("focus_element", **params)
 
@@ -5735,7 +6646,9 @@ def rollback_checkpoint(label: str) -> dict:
     assistant) edited after the mark, or when history, which keeps 1000 steps
     and 64 MB of terrain snapshots, no longer reaches it. Edits outside history, such
     as tool_action, water or a map resize, cannot be reversed; the reply lists
-    them under `not_reversible`. Tell the user what was and was not undone.
+    them under `not_reversible`; steps whose elements were already gone are
+    dropped and listed under `skipped`, and steps an undo since the mark took
+    away come back, under `redone`. Tell the user what was and was not undone.
     Edit replies carry `checkpoint_warning` as the mark nears the history
     limit: save_map then.
     """
@@ -5744,10 +6657,33 @@ def rollback_checkpoint(label: str) -> dict:
     # The bridge stops when a step acts on an object that an earlier step of
     # this rollback is still putting back (that happens on the next frame),
     # and says `continue`. Each pass re-checks other sessions and history.
-    kinds: list[str] = []
-    for _ in range(ROLLBACK_PASSES):
-        result = bridge.request("rollback_checkpoint", label=label)
-        kinds.extend(result.get("kinds", []))
+    # Each pass reports only its own steps; the reply covers all of them.
+    totals: dict[str, list] = {"kinds": [], "skipped": [], "redone": []}
+    result: dict = {}
+    for passes in range(ROLLBACK_PASSES):
+        try:
+            result = bridge.request("rollback_checkpoint", label=label)
+        except DungeondraftMCPError as exc:
+            if not passes:
+                raise
+            # A later pass was refused (another session edited in between)
+            # or went unanswered. The earlier passes' undos stand: say so,
+            # never "nothing was changed".
+            done = len(totals["kinds"])
+            result.pop("continue", None)
+            return {
+                **result,
+                **totals,
+                "rolled_back": done,
+                "changed": "partial",
+                "stopped": (
+                    f"{done} step(s) were undone before this rollback stopped: {exc}. "
+                    "Tell the user the rollback is incomplete; read get_status before "
+                    "calling rollback_checkpoint again"
+                ),
+            }
+        for key, seen in totals.items():
+            seen.extend(result.get(key, []))
         if not result.get("continue"):
             break
         time.sleep(0.05)
@@ -5755,8 +6691,8 @@ def rollback_checkpoint(label: str) -> dict:
         result["stopped"] = (
             f"still unfinished after {ROLLBACK_PASSES} passes; call rollback_checkpoint again"
         )
-    result["kinds"] = kinds
-    result["rolled_back"] = len(kinds)
+    result.update(totals)
+    result["rolled_back"] = len(totals["kinds"])
     result.pop("continue", None)
     return result
 
@@ -5781,13 +6717,21 @@ def undo() -> dict:
     move_elements call is one step, so one undo reverses all of it — provided
     nothing undoable has happened since. Undo always takes the newest step; it
     cannot target an older one.
+
+    `undone: false` with `skipped` (the step's kind) means that step's
+    elements were already gone (deleted in Dungeondraft, or a level removed):
+    it was dropped, not reversed. Call undo again for the step before it.
     """
     return bridge.request("undo")
 
 
 @tool()
 def redo() -> dict:
-    """Re-apply the last edit reversed by undo()."""
+    """Re-apply the last edit reversed by undo().
+
+    `redone: false` with `skipped` means that step's elements were already
+    gone: it was dropped, not re-applied. Call redo again for the next one.
+    """
     return bridge.request("redo")
 
 
@@ -5914,7 +6858,7 @@ def inspect_dungeondraft_installation(live: bool = False) -> dict:
         ),
         "other_copies": others,
         "live_identity": (
-            vars(installer.live_bridge_identity()) if live else {"status": "not checked"}
+            vars(installer.live_bridge_identity(bridge)) if live else {"status": "not checked"}
         ),
         "latest_log": {
             "status": evidence.status,
@@ -5965,6 +6909,13 @@ def install_dungeondraft_bridge(
             "candidates": [str(path) for path in installer.candidate_mods_dirs()],
         }
 
+    problem = installer.mods_dir_problem(Path(mods_dir))
+    if problem:
+        return {
+            "changed": False,
+            "refused": problem,
+            "candidates": [str(path) for path in installer.candidate_mods_dirs()],
+        }
     plan = installer.plan_install(
         Path(mods_dir),
         datetime.now(UTC),
@@ -6018,10 +6969,47 @@ def install_dungeondraft_bridge(
     return reply
 
 
+@tool()
+def update_companion(
+    confirm: Annotated[
+        bool, Field(description="false previews; true downloads and stages, on the user's yes")
+    ] = False,
+    install_bridge: Annotated[
+        bool,
+        Field(description="with confirm: also install the new release's Dungeondraft mod"),
+    ] = False,
+) -> dict:
+    """Update this companion to the latest release, when the user asks for it.
+
+    1. Call with no arguments to preview. Pass `tell_user` to the user in
+       your own words and ask them. confirm=true is refused until this
+       server has returned that preview; the user's say is their answer to
+       you and their client's approval of the call.
+    2. Only on their yes, call again with confirm=true. It downloads this
+       computer's release, checks it against the release's signed list of
+       files, and sets it up beside this version. Nothing running is
+       replaced; the new version starts with the user's next chat.
+    3. When the reply's `next` says so, show the user `bridge.output` and,
+       on their yes, call with confirm=true and install_bridge=true. The
+       new mod loads when they fully quit and reopen Dungeondraft.
+
+    Always pass `tell_user` on: it says when to restart the chat or
+    Dungeondraft, and reports an earlier update that did not start
+    (`previous_attempt`). `state` is current, available, ready, staged,
+    refused, manual, update_elsewhere, disabled or unavailable. For a Python
+    package, the .deb, a Claude Code plugin or a Claude Desktop extension,
+    `tell_user` gives the steps for that install instead, and nothing is
+    downloaded here. There is no way to choose another source or version.
+    """
+    return companion_update.update(confirm=confirm, install_bridge=install_bridge)
+
+
 def main() -> None:
     lifecycle.start()
-    handshake.install()
+    # A staged update that answered initialize has started: rollback ends.
+    handshake.install(on_initialized=update_staging.confirm_started)
     updates.start_background_check()
+    skill_updates.start_background_fetch()
     mcp.run()
 
 

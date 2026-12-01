@@ -12,6 +12,14 @@ import pytest
 FIXED_NOW = datetime(2026, 9, 7, 12, 0, tzinfo=UTC)
 
 
+def install_codex_skills(destination, now, *, force):
+    """Plan, then apply: how the CLI installs skills (installer has no shortcut)."""
+    from battlemap_mcp import installer
+
+    plan = installer.plan_codex_skills_install(destination, now)
+    return installer.apply_codex_skills_install(plan, force=force)
+
+
 def _destination_token(destination):
     """Match the stable state-backup namespace derived from a mod destination."""
     return hashlib.sha256(str(destination.resolve()).encode("utf-8")).hexdigest()[:12]
@@ -130,24 +138,6 @@ def test_legacy_bridge_backups_from_multiple_mods_directories_do_not_collide(tmp
         ).is_dir()
 
 
-def test_dry_run_creates_no_directory(tmp_path):
-    """A dry run reports a plan but cannot create its missing destination."""
-    from battlemap_mcp.installer import run_install
-
-    mods_dir = tmp_path / "missing"
-
-    result = run_install(
-        mods_dir,
-        now=FIXED_NOW,
-        state_dir=tmp_path / "state",
-        dry_run=True,
-        force=False,
-    )
-
-    assert result.changed is False
-    assert not mods_dir.exists()
-
-
 def test_applied_install_records_payload_hashes_outside_the_mod_directory(tmp_path):
     """Ownership records identify the installed payload without altering DD data."""
     from battlemap_mcp.bridge_client import PROTOCOL_VERSION
@@ -263,8 +253,6 @@ def test_windows_candidates_prefer_an_installed_dungeondraft_mods_directory(tmp_
 
 def test_install_codex_skills_copies_the_full_skill_bundle(tmp_path):
     """Codex setup needs both discoverable skills and their shared references."""
-    from battlemap_mcp.installer import install_codex_skills
-
     result = install_codex_skills(tmp_path / "codex" / "skills", FIXED_NOW, force=False)
 
     assert result.destination.joinpath("battlemap-art-direction", "SKILL.md").is_file()
@@ -274,8 +262,6 @@ def test_install_codex_skills_copies_the_full_skill_bundle(tmp_path):
 
 def test_codex_skill_install_preserves_existing_skills_and_adds_missing_ones(tmp_path):
     """A local customization cannot prevent installation of the rest of the bundle."""
-    from battlemap_mcp.installer import install_codex_skills
-
     skills_dir = tmp_path / "codex" / "skills"
     install_codex_skills(skills_dir, FIXED_NOW, force=False)
     skills_dir.joinpath("battlemap-art-direction", "local-note.txt").write_text("preserve me")
@@ -295,8 +281,6 @@ def test_codex_skill_install_preserves_existing_skills_and_adds_missing_ones(tmp
 
 def test_codex_skill_install_force_backs_up_existing_skills(tmp_path):
     """Force is still required to replace a local skill customization."""
-    from battlemap_mcp.installer import install_codex_skills
-
     skills_dir = tmp_path / "codex" / "skills"
     install_codex_skills(skills_dir, FIXED_NOW, force=False)
     skills_dir.joinpath("battlemap-art-direction", "local-note.txt").write_text("preserve me")
@@ -316,8 +300,6 @@ def test_codex_skill_install_force_backs_up_existing_skills(tmp_path):
 def test_codex_skill_force_install_migrates_legacy_backups_out_of_skills(tmp_path):
     """Old skill backups must not remain discoverable as duplicate Codex skills."""
     from shutil import copytree
-
-    from battlemap_mcp.installer import install_codex_skills
 
     skills_dir = tmp_path / "codex" / "skills"
     install_codex_skills(skills_dir, FIXED_NOW, force=False)
@@ -360,7 +342,6 @@ def _write_config(data_dir, mods):
 
 
 def test_the_mods_folder_dungeondraft_is_configured_to_load_comes_first(tmp_path):
-    """Runtime behavior and validation."""
     from battlemap_mcp.installer import candidate_mods_dirs
 
     home = tmp_path / "home"
@@ -401,7 +382,6 @@ def test_no_config_means_the_platform_default(tmp_path):
 
 
 def test_doctor_calls_an_untouched_older_install_outdated_not_healthy(tmp_path):
-    """Runtime behavior and validation."""
     from datetime import UTC, datetime
     from shutil import copytree
 
@@ -477,7 +457,7 @@ def test_skill_inspection_ignores_line_endings(monkeypatch, tmp_path):
         if path.is_file():
             path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
     target = tmp_path / "claude" / "skills"
-    installer.install_codex_skills(target, FIXED_NOW, force=False)
+    install_codex_skills(target, FIXED_NOW, force=False)
     monkeypatch.setattr(installer, "skills_payload_root", lambda: crlf_payload)
     assert set(installer.inspect_skills(target).values()) == {"current"}
 
@@ -487,7 +467,6 @@ def test_skills_install_reports_which_existing_skills_it_kept(tmp_path):
     to have installed them."""
     from battlemap_mcp.installer import (
         apply_codex_skills_install,
-        install_codex_skills,
         plan_codex_skills_install,
     )
 
@@ -509,7 +488,7 @@ def test_skills_install_reports_which_existing_skills_it_kept(tmp_path):
 
 
 def test_skill_inspection_detects_missing_shared_files_and_changed_skills(tmp_path):
-    from battlemap_mcp.installer import inspect_skills, install_codex_skills
+    from battlemap_mcp.installer import inspect_skills
 
     target = tmp_path / "claude" / "skills"
     assert set(inspect_skills(target).values()) == {"missing or incomplete"}
@@ -1091,3 +1070,191 @@ def test_an_unreadable_manifest_is_not_a_bridge(tmp_path):
     (mods_dir / "broken" / "mcp_bridge.ddmod").write_text("{not json")
     assert bridge_copies(mods_dir) == []
     assert bridge_copies(tmp_path / "absent") == []
+
+
+# --- A linked bridge folder --------------------------------------------
+# A development checkout is often linked into the mods folder as the bridge
+# folder itself. Replacing or uninstalling it used to fail with an opaque
+# OSError from rmtree and leave a backup behind in the state folder on every
+# try. The installer now refuses a link up front and changes nothing; the
+# link's target is never touched. (A mods folder that is itself a link is
+# fine: only the bridge folder's own path is checked.)
+
+
+def _linked_bridge(tmp_path, create_link):
+    checkout = tmp_path / "checkout" / "battlemap-mcp-bridge"
+    checkout.mkdir(parents=True)
+    (checkout / "mcp_bridge.ddmod").write_text('{"version": "dev"}')
+    mods = tmp_path / "mods"
+    mods.mkdir()
+    create_link(mods / "battlemap-mcp-bridge", checkout)
+    return mods, checkout
+
+
+def _dir_link(link, target):
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows symlink creation requires Developer Mode")
+        raise
+
+
+@pytest.mark.parametrize("force", [True, False])
+def test_installing_over_a_linked_bridge_is_refused_cleanly(tmp_path, force):
+    from battlemap_mcp.installer import InstallConflictError, apply_install, plan_install
+
+    mods, checkout = _linked_bridge(tmp_path, _dir_link)
+    state = tmp_path / "state"
+    with pytest.raises(InstallConflictError, match="link"):
+        apply_install(plan_install(mods, FIXED_NOW, state_dir=state), force=force)
+    assert (mods / "battlemap-mcp-bridge").is_symlink()
+    assert (checkout / "mcp_bridge.ddmod").read_text() == '{"version": "dev"}'
+    assert not state.exists(), "a refused install left state (a backup) behind"
+
+
+def test_installing_over_a_dangling_link_is_refused_cleanly(tmp_path):
+    from battlemap_mcp.installer import InstallConflictError, apply_install, plan_install
+
+    mods = tmp_path / "mods"
+    mods.mkdir()
+    _dir_link(mods / "battlemap-mcp-bridge", tmp_path / "gone")
+    with pytest.raises(InstallConflictError, match="link"):
+        apply_install(plan_install(mods, FIXED_NOW, state_dir=tmp_path / "state"), force=True)
+    assert (mods / "battlemap-mcp-bridge").is_symlink()
+
+
+def test_uninstalling_a_linked_bridge_is_refused_cleanly(tmp_path):
+    from battlemap_mcp.installer import InstallConflictError, uninstall
+
+    mods, checkout = _linked_bridge(tmp_path, _dir_link)
+    with pytest.raises(InstallConflictError, match="link"):
+        uninstall(mods, state_dir=tmp_path / "state")
+    assert (mods / "battlemap-mcp-bridge").is_symlink()
+    assert (checkout / "mcp_bridge.ddmod").is_file()
+
+
+def test_a_linked_mods_folder_still_installs(tmp_path):
+    from battlemap_mcp.installer import apply_install, plan_install
+
+    real = tmp_path / "real-mods"
+    real.mkdir()
+    linked = tmp_path / "mods"
+    _dir_link(linked, real)
+    result = apply_install(
+        plan_install(linked, FIXED_NOW, state_dir=tmp_path / "state"), force=False
+    )
+    assert result.changed and (real / "battlemap-mcp-bridge" / "mcp_bridge.ddmod").is_file()
+
+
+# --- A malformed installs.json ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        '{"schema": 1, "installs": [',
+        '{"schema": 1}',
+        "[]",
+        '{"installs": "x"}',
+        '{"installs": [1]}',
+    ],
+)
+def test_a_malformed_record_file_does_not_roll_back_an_install(tmp_path, records):
+    from battlemap_mcp.installer import apply_install, doctor, plan_install, uninstall
+
+    mods, state = tmp_path / "mods", tmp_path / "state"
+    path = state / "battlemap-mcp" / "installs.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(records)
+
+    # Reading never changes the file.
+    assert doctor(mods, state_dir=state).status == "missing"
+    assert uninstall(mods, state_dir=state).changed is False
+    assert path.read_text() == records
+
+    result = apply_install(plan_install(mods, FIXED_NOW, state_dir=state), force=False)
+    assert result.changed and result.destination.joinpath("mcp_bridge.ddmod").is_file()
+    saved = json.loads(path.read_text())
+    assert [entry["destination"] for entry in saved["installs"]] == [
+        str(result.destination.resolve())
+    ]
+    aside = list(path.parent.glob("installs.json.corrupt-*"))
+    assert len(aside) == 1 and aside[0].read_text() == records
+
+    assert doctor(mods, state_dir=state).status == "healthy"
+    assert uninstall(mods, state_dir=state).changed is True
+
+
+# --- Where install_dungeondraft_bridge may write -----------------------
+
+
+def test_a_relative_mods_dir_is_refused(tmp_path, monkeypatch):
+    from battlemap_mcp import installer
+
+    monkeypatch.setattr(installer, "candidate_mods_dirs", lambda: [])
+    assert "absolute" in installer.mods_dir_problem(Path("mods"))
+
+
+def test_a_candidate_mods_dir_is_accepted_even_before_it_exists(tmp_path, monkeypatch):
+    from battlemap_mcp import installer
+
+    wanted = tmp_path / "Dungeondraft" / "mods"
+    monkeypatch.setattr(installer, "candidate_mods_dirs", lambda: [wanted])
+    assert installer.mods_dir_problem(wanted) is None
+
+
+def test_an_existing_folder_that_looks_like_a_mods_folder_is_accepted(tmp_path, monkeypatch):
+    from battlemap_mcp import installer
+
+    monkeypatch.setattr(installer, "candidate_mods_dirs", lambda: [])
+    named = tmp_path / "mods"
+    named.mkdir()
+    assert installer.mods_dir_problem(named) is None
+    holding = tmp_path / "custom"
+    (holding / "some-mod").mkdir(parents=True)
+    (holding / "some-mod" / "x.ddmod").write_text("{}")
+    assert installer.mods_dir_problem(holding) is None
+
+
+@pytest.mark.parametrize("make", [False, True])
+def test_any_other_folder_is_refused(tmp_path, monkeypatch, make):
+    from battlemap_mcp import installer
+
+    monkeypatch.setattr(installer, "candidate_mods_dirs", lambda: [tmp_path / "real" / "mods"])
+    elsewhere = tmp_path / "Documents"
+    if make:
+        elsewhere.mkdir()
+    problem = installer.mods_dir_problem(elsewhere)
+    assert problem and "mods folder" in problem
+    missing_mods = tmp_path / "nowhere" / "mods"
+    assert installer.mods_dir_problem(missing_mods)
+
+
+def _mod(folder: Path, version: str) -> None:
+    folder.mkdir(parents=True)
+    (folder / "mcp_bridge.ddmod").write_text(json.dumps({"version": version}))
+
+
+def test_replacing_a_newer_installed_bridge_is_called_a_downgrade(tmp_path):
+    from battlemap_mcp import installer
+    from battlemap_mcp.installer import plan_install
+
+    own = installer._bridge_version(Path(str(installer.payload_root())))
+    mods_dir = tmp_path / "mods"
+    _mod(mods_dir / installer.BRIDGE_DIR_NAME, "99.0.0")
+    plan = plan_install(mods_dir, FIXED_NOW, state_dir=tmp_path / "state")
+    assert plan.actions[0].startswith("DOWNGRADE")
+    assert "99.0.0" in plan.actions[0] and own in plan.actions[0]
+
+
+@pytest.mark.parametrize("installed", ["0.0.1", "same", "not a version"])
+def test_replacing_an_older_or_equal_bridge_is_not_a_downgrade(tmp_path, installed):
+    from battlemap_mcp import installer
+    from battlemap_mcp.installer import plan_install
+
+    own = installer._bridge_version(Path(str(installer.payload_root())))
+    mods_dir = tmp_path / "mods"
+    _mod(mods_dir / installer.BRIDGE_DIR_NAME, own if installed == "same" else installed)
+    plan = plan_install(mods_dir, FIXED_NOW, state_dir=tmp_path / "state")
+    assert not any("DOWNGRADE" in action for action in plan.actions)

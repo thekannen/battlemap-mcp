@@ -1,4 +1,4 @@
-"""Typed wall merge boundary validation; geometry is exercised by live UAT."""
+"""Typed wall merge boundary validation; geometry is exercised by live tests."""
 
 import pytest
 

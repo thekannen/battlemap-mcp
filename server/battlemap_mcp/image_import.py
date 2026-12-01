@@ -22,11 +22,29 @@ MAX_PIXELS = 16_000_000
 MAX_PACK_IMAGES = 100
 MAX_PACK_IMAGE_BYTES = 256 * 1024 * 1024
 PACK_SUFFIX = pack_contents.PACK_SUFFIX
+# Pillow's decompression-bomb guard, set once for the whole process. The
+# bridge renders up to 16384 px a side (268 M px) and Pillow's default refused
+# anything past ~179 M px, so a complete large export was reported as a crash.
+# Pillow raises at twice this and only warns above it. Set, never
+# saved and restored: tools run on worker threads, and a save/restore pair
+# racing another left the guard raised for the life of the process.
+PIXEL_LIMIT = 300_000_000
+# What Dungeondraft itself writes into an export. Every other decoder Pillow
+# registers (TIFF, BMP, FPX, EPS, ...) is kept away from untrusted bytes.
+EXPORT_FORMATS = ("PNG", "WEBP", "JPEG")
+
+
+def pillow():
+    """Pillow's Image module, imported on first use, with the process-wide limit."""
+    from PIL import Image
+
+    Image.MAX_IMAGE_PIXELS = PIXEL_LIMIT
+    return Image
 
 
 def read_png(path: str) -> bytes:
     """The file's bytes, if it is a PNG that decodes within the limits."""
-    from PIL import Image
+    Image = pillow()
 
     source = Path(path).expanduser()
     if not source.is_absolute() or not source.is_file() or source.suffix.lower() != ".png":
@@ -36,7 +54,7 @@ def read_png(path: str) -> bytes:
     if len(data) > MAX_BYTES:
         raise ValidationError("PNG must not exceed 32 MiB")
     try:
-        with Image.open(io.BytesIO(data)) as image:
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as image:
             if image.format != "PNG":
                 raise ValueError("not PNG")
             w, h = image.size
@@ -44,7 +62,7 @@ def read_png(path: str) -> bytes:
                 raise ValueError("exceeds 8192 pixels per side or 16 million pixels")
             image.verify()
         # verify() checks chunks and CRCs but does not decompress the pixels.
-        with Image.open(io.BytesIO(data)) as image:
+        with Image.open(io.BytesIO(data), formats=("PNG",)) as image:
             image.load()
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         raise ValidationError(f"invalid or oversized PNG: {exc}") from exc

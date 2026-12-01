@@ -1,5 +1,3 @@
-"""Runtime behavior and validation."""
-
 from battlemap_mcp import server
 
 

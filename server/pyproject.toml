@@ -1,10 +1,49 @@
 [project]
 name = "battlemap-mcp"
-version = "1.4.3"
+version = "1.5.0"
 description = "MCP server bridging an LLM to a running Dungeondraft instance via its modding API"
+# The package index page. License texts must sit inside this folder to be
+# packaged, so LICENSE and NOTICE.md here are copies of the repository's.
+readme = "README.md"
+license-files = ["LICENSE", "NOTICE.md"]
+# Capitalised so the export's rename leaves the word people search for.
+keywords = ["Dungeondraft", "mcp", "model-context-protocol", "battle-map", "ttrpg"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Games/Entertainment :: Role-Playing",
+]
 requires-python = ">=3.11"
 license = "MIT"
-dependencies = ["mcp>=2.1,<3", "Pillow>=10.4"]
+authors = [{ name = "thekannen" }]
+# mcp is narrowed to the minor release the companion ships (MCP_SDK_PINS in
+# tools/release.py), so dev, CI and a release all test the same SDK. Raise
+# both together, after a Claude Code cold-start check (docs/releases.md).
+# cryptography verifies signed release and skill manifests (signed_manifest.py),
+# so it is a direct dependency. It has no Intel macOS wheel from 49, so a plain
+# pip or uvx install there would try to compile it: held below 49 there, 50 or
+# newer elsewhere, the same split as the companion's packaging/constraints.txt.
+dependencies = [
+    "mcp>=2.2,<2.3",
+    "pydantic>=2",
+    "Pillow>=13.0,<14",
+    "cryptography>=48,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "cryptography>=50; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+]
+
+[project.urls]
+Homepage = "https://github.com/thekannen/battlemap-mcp"
+Documentation = "https://knownframe.com/battlemap-mcp/docs/"
+Repository = "https://github.com/thekannen/battlemap-mcp"
+Issues = "https://github.com/thekannen/battlemap-mcp/issues"
+Releases = "https://github.com/thekannen/battlemap-mcp/releases"
 
 [project.scripts]
 battlemap-mcp = "battlemap_mcp.cli:main"
@@ -12,6 +51,11 @@ battlemap-mcp = "battlemap_mcp.cli:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+# The source archive is published too. Without this list, one built from a
+# checkout carries the tests and development tools along.
+[tool.hatch.build.targets.sdist]
+only-include = ["battlemap_mcp", "hatch_build.py"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["battlemap_mcp"]
@@ -22,9 +66,11 @@ path = "hatch_build.py"
 [project.optional-dependencies]
 dev = [
     "build>=1.2",
+    "pip-audit>=2.7",
     "pytest>=8.0",
     "ruff>=0.6",
     "mypy>=1.11",
+    "vulture>=2.11",
 ]
 
 [tool.pytest.ini_options]

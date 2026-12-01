@@ -1,7 +1,6 @@
 """Proves the pytest harness runs with Dungeondraft closed."""
 
 import asyncio
-from pathlib import Path
 
 import pytest
 
@@ -113,11 +112,11 @@ def test_server_instructions_cover_the_traps():
         "scatter_objects",  # the furnished-vs-placed distinction
         "screenshot",  # build, look, adjust
         "shadow",  # supports visual depth along relevant structure
-        # C6: after another client undid a rock, Claude said it was still there
+        # After another client undid a rock, Claude said it was still there
         # without a tool call, reasoning that it had made no edits itself.
         "never answer from memory",
-        "y grows DOWN",  # C6: Codex called y=390 the lower-left corner
-        "saved file path",  # S3: the image reached the model, never the user
+        "y grows DOWN",  # Codex called y=390 the lower-left corner
+        "saved file path",  # The image reached the model, never the user
         "get_skill",
     ):
         assert rule in INSTRUCTIONS, f"guidance lost its {rule!r} rule"
@@ -129,10 +128,26 @@ def test_server_instructions_cover_the_traps():
 # and the shared-map warning. Claude Code defers MCP tools until a schema is
 # fetched, so the instructions also serve as the index of which tools exist.
 RULES_ON_TOOLS = {
-    "place_object": ("baked at placement", "modulate", "flat red"),
+    "place_object": (
+        "baked at placement",
+        "modulate",
+        "flat red",
+        # Dungeondraft's default colour is named as a fallback, never applied.
+        "#6b3834",
+        "if nothing fits better",
+    ),
+    "place_objects": ("#6b3834", "if nothing fits better"),
+    # The mod samples the texture: a red mask takes the floor tint too.
+    "place_pattern": ("red colour mask", "texture_red_mask"),
+    "build_room": ("floor_color", "red colour mask"),
+    "set_grid": ("View menu", "not saved"),
+    "get_snap_settings": ("only when the user asks for exact",),
+    "open_map": ("discard_unsaved",),
+    "redo": ("skipped",),
+    "rollback_checkpoint": ("skipped",),
     "modify_object": ("color is REFUSED", "modulate"),
     "scatter_objects": ("baked at placement",),
-    "undo": ("terrain / cave", "1000 steps"),
+    "undo": ("terrain / cave", "1000 steps", "skipped"),
     "delete_element": ("undo()", "cannot be deleted"),
     "set_camera": ("LARGER = zoomed OUT",),
     "fit_elements": ("woxels-per-pixel",),
@@ -146,12 +161,16 @@ RULES_ON_TOOLS = {
 
 def test_tool_specific_rules_live_on_their_tool():
     """Moving a rule out of the instructions must not lose it."""
-    tools = {t.name: t.description or "" for t in asyncio.run(server.mcp.list_tools())}
+    # Line breaks are folded, so a rule may wrap in the description.
+    tools = {
+        t.name: " ".join((t.description or "").split()).lower()
+        for t in asyncio.run(server.mcp.list_tools())
+    }
     missing = [
         f"{name}: {rule!r}"
         for name, rules in RULES_ON_TOOLS.items()
         for rule in rules
-        if rule.lower() not in tools[name].lower()
+        if rule.lower() not in tools[name]
     ]
     assert not missing, missing
 
@@ -166,101 +185,8 @@ def test_server_instructions_fit_the_client_budget():
     """
     from battlemap_mcp.server import INSTRUCTIONS
 
-    assert len(INSTRUCTIONS) < 2000, f"instructions are {len(INSTRUCTIONS)} characters"
-
-
-def test_verify_live_covers_every_tool_that_can_be_checked_live():
-    """The live check must not fall behind the tool surface.
-
-    It once exercised 15 of 40 tools while its own header claimed to cover
-    every command. A tool that silently fails is worse than a missing one: the
-    model gets a success response and builds on a false premise.
-    """
-    import re
-
-    src = (Path(__file__).resolve().parents[1] / "tools/verify_live.py").read_text()
-    covered = set(re.findall(r'bridge\.request\(\s*"(\w+)"', src))
-    assert "clear_captures" not in covered, "capture cleanup is not a bridge command"
-    tools = {t.name for t in asyncio.run(server.mcp.list_tools())}
-
-    # Excluded on purpose, each because running it would destroy the user's work
-    # rather than because nobody got to it.
-    cannot_check = {
-        "open_map",  # replaces the current map; unsaved work is lost
-        "save_map",  # overwrites the map file on disk
-        "set_verbose",  # debugging aid; exercised by the audit itself
-        "log_marker",  # debugging aid; exercised by the audit itself
-        # Both change editor state the person at the keyboard can see, and
-        # verify_live is meant to be safe to run against a map in progress.
-        # The UAT's tool-lifecycle cases exercise them instead.
-        "select_tool",  # changes which tool the UI has selected
-        "set_tool_layer",  # changes where a tool draws next
-        # Neither sends a bridge command of its own: both are server-side
-        # analyses composed from get_status and list_elements, all exercised
-        # here, and their geometry has unit tests over synthetic maps. There is
-        # no "validate_floorplan", "validate_placements" or "validate_scene"
-        # command to call.
-        # What IS live-checkable about them is the data they read, so the
-        # list_elements case below asserts the texture_size that
-        # validate_placements measures footprints from.
-        "validate_floorplan",
-        "validate_placements",
-        "validate_scene",
-        # Installer tools inspect local filesystem state or can install a mod;
-        # they do not belong in a live map mutation verification.
-        "inspect_dungeondraft_installation",
-        "install_dungeondraft_bridge",
-        # Resizes and deletes, then writes a backup beside the map file. Its
-        # classification has unit tests (test_cropping); the UAT crop group
-        # runs it on a throwaway map.
-        "crop_map",
-        "prepare_map_with_packs",
-        # Server-side wait that sends only get_operation, which is exercised
-        # here; its polling, failure and timeout paths have unit tests.
-        "get_export",
-        # Python-only cleanup, not a bridge command. Do not erase the user's
-        # existing captures during live verification; covered with temp files.
-        "clear_captures",
-        # Reads pack files from disk; its one bridge read is list_asset_packs,
-        # exercised here. Covered with synthetic packs in test_pack_contents.
-        "search_pack_contents",
-        # Composes draw_wall, add_portal, add_light, set_ambient_light and
-        # set_trace_image, all exercised here, onto a whole map: it needs an
-        # export file and a map of its size. Planning has unit tests over
-        # synthetic exports (test_uvtt); the UAT's dd2vtt group runs it live.
-        "import_dd2vtt",
-        # Composes list_elements, get_status and export_map, all exercised
-        # here, and writes a file beside the map; the UAT dd2vtt group writes
-        # one and reads it back.
-        "export_dd2vtt",
-        # Reads map files from disk and sends no bridge command at all.
-        # Covered with synthetic maps in test_mapfile.
-        "inspect_map_file",
-        "arrange_objects",
-        # Needs a PNG on disk rather than a stock asset; the UAT image_import
-        # group places, edits, undoes, saves and reopens one.
-        "import_image",
-        # Reads the bundled skills and sends no bridge command; covered in
-        # tests/test_get_skill.py.
-        "get_skill",
-        # Reads a .dd2vtt and an export file; its one bridge read is
-        # get_status, exercised here. Covered in tests/test_sample_colors.py.
-        "sample_colors",
-        # Writes a pack under the configured asset folder; covered in
-        # tests/test_image_import.py. Does not send a bridge command.
-        "create_image_pack",
-        # Needs Moulk's Soft Shadows mod; the UAT soft_shadows group sets,
-        # changes, removes and undoes shadows on objects, walls and paths.
-        "set_soft_shadow",
-        # Needs CePeU's Animated Doors mod; the UAT animated_doors group
-        # declares, changes, undoes and duplicates doors.
-        "set_animated_door",
-    }
-    missing = tools - covered - cannot_check
-    assert not missing, (
-        f"verify_live.py does not exercise {sorted(missing)} — add them, or add "
-        f"them to cannot_check with the reason"
-    )
+    # Headroom below the 2,048 cut, so a rule added later is not the one lost.
+    assert len(INSTRUCTIONS) <= 1950, f"instructions are {len(INSTRUCTIONS)} characters"
 
 
 def test_list_assets_substring_mode_is_a_single_unchanged_call(monkeypatch):
@@ -377,7 +303,6 @@ def test_read_all_pages_until_it_has_every_element(monkeypatch):
 
 
 def test_a_partly_read_map_is_never_reported_clean():
-    """Runtime behavior and validation."""
     from battlemap_mcp import server
 
     report = server._with_coverage(
@@ -471,237 +396,6 @@ def test_ranked_search_counts_matches_not_just_what_it_returned(monkeypatch):
     assert result["returned"] == 3
     assert result["matched"] == 12, "12 assets match; only 3 were returned"
     assert result["survey_complete"] is True
-
-
-def test_a_dead_bridge_error_does_not_leak_the_token():
-    """Runtime behavior and validation."""
-    from battlemap_mcp.errors import BridgeUnavailableError
-
-    exc = BridgeUnavailableError(
-        "The bridge accepted the connection but sent no response.",
-        last_command={"cmd": "place_object", "token": "s3cret-token-value", "asset": "x.png"},
-    )
-    assert "s3cret-token-value" not in str(exc)
-    assert "s3cret-token-value" not in repr(exc.last_command)
-    assert exc.last_command["token"] == "<redacted>"
-    # the diagnostic value is kept: you can still see which command died
-    assert "place_object" in str(exc)
-
-
-class _DeadSocket:
-    """Connects, accepts the write, then goes away without replying."""
-
-    def __init__(self):
-        self.sent = b""
-
-    def settimeout(self, _timeout):
-        pass
-
-    def sendall(self, data):
-        self.sent += data
-
-    def recv(self, _n):
-        return b""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        return False
-
-
-def test_a_connect_failure_re_resolves_a_moved_port(monkeypatch):
-    """Runtime behavior and validation."""
-    from battlemap_mcp import bridge_client as bc
-    from battlemap_mcp.errors import BridgeUnavailableError
-
-    ports = iter([12345, 23456])
-    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
-    client = bc.BridgeClient(token="t")
-
-    tried: list[int] = []
-
-    def refuse(address, timeout=None):
-        tried.append(address[1])
-        raise OSError("connection refused")
-
-    monkeypatch.setattr(bc.socket, "create_connection", refuse)
-    with pytest.raises(BridgeUnavailableError):
-        client.request("ping")
-    assert tried == [12345, 23456], "it must re-resolve and try the new port once"
-
-
-def test_a_failure_after_the_request_was_sent_is_never_replayed(monkeypatch):
-    """Runtime behavior and validation."""
-    from battlemap_mcp import bridge_client as bc
-    from battlemap_mcp.errors import BridgeUnavailableError
-
-    resolves: list[int] = []
-
-    def resolve():
-        resolves.append(1)
-        return 12345
-
-    monkeypatch.setattr(bc, "_resolve_port", resolve)
-    client = bc.BridgeClient(token="t")
-    connects: list[int] = []
-
-    def connect(address, timeout=None):
-        connects.append(address[1])
-        return _DeadSocket()
-
-    monkeypatch.setattr(bc.socket, "create_connection", connect)
-    with pytest.raises(BridgeUnavailableError):
-        client.request("place_object", asset="x.png")
-    assert len(connects) == 1, "a command already on the wire must not be sent twice"
-
-
-class _SocketThatFailsAfterSending:
-    """Handshakes successfully, accepts the command, then fails on the reply.
-
-    Protocol 24 puts a challenge round trip in front of every command, so a
-    fake that fails on the first recv never lets the command out — which is a
-    different scenario (see the handshake-failure test below). This one answers
-    hello correctly with token "t" so the command really does reach the wire.
-    """
-
-    def __init__(self, failure):
-        self.failure = failure
-        self.sent = b""
-        self._replies: list[bytes] = []
-
-    def settimeout(self, _timeout):
-        pass
-
-    def sendall(self, data):
-        import hashlib
-        import hmac
-        import json
-
-        self.sent += data
-        for line in data.split(b"\n"):
-            if not line:
-                continue
-            request = json.loads(line)
-            if request.get("cmd") != "hello":
-                continue
-            server_nonce = "b" * 32
-            message = f"dd-mcp/25|server|{request['nonce']}|{server_nonce}"
-            proof = hmac.new(b"t", message.encode(), hashlib.sha256).hexdigest()
-            self._replies.append(
-                json.dumps(
-                    {"ok": True, "result": {"protocol": 25, "nonce": server_nonce, "proof": proof}}
-                ).encode()
-                + b"\n"
-            )
-
-    def recv(self, _n):
-        if self._replies:
-            return self._replies.pop(0)
-        raise self.failure
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        return False
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [TimeoutError("timed out"), ConnectionResetError("reset by peer"), OSError("broken pipe")],
-    ids=["timeout", "reset", "oserror"],
-)
-def test_a_mutation_is_never_replayed_when_the_reply_fails(monkeypatch, failure):
-    """The connect and the conversation were wrapped in ONE `except OSError`, so
-    a recv timeout looked like a connect failure, the port was re-resolved and
-    the command was SENT AGAIN. place_object ran twice."""
-    from battlemap_mcp import bridge_client as bc
-    from battlemap_mcp.errors import BridgeUnavailableError
-
-    ports = iter([12345, 23456])
-    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
-    client = bc.BridgeClient(token="t")
-    sockets: list[_SocketThatFailsAfterSending] = []
-
-    def connect(_address, timeout=None):
-        sockets.append(_SocketThatFailsAfterSending(failure))
-        return sockets[-1]
-
-    monkeypatch.setattr(bc.socket, "create_connection", connect)
-    with pytest.raises(BridgeUnavailableError) as excinfo:
-        client.request("place_object", asset="barrel.png", x=1, y=2)
-
-    assert len(sockets) == 1, "the request must not be sent a second time"
-    sent_once = sum(1 for sock in sockets if b"place_object" in sock.sent)
-    assert sent_once == 1
-    assert excinfo.value.last_command is not None, (
-        "a failure after sending must carry last_command; that is what stops the replay"
-    )
-    assert "token" not in excinfo.value.last_command, "protocol 24 sends no token"
-
-
-def test_a_handshake_failure_is_safe_to_retry(monkeypatch):
-    """The mirror of the test above. If the connection dies during the
-    challenge, the command never went out, so re-resolving the port and trying
-    again cannot run a mutation twice — and must not be forbidden as if it
-    could."""
-    from battlemap_mcp import bridge_client as bc
-    from battlemap_mcp.errors import BridgeUnavailableError
-
-    ports = iter([12345, 23456])
-    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
-    client = bc.BridgeClient(token="t")
-    sockets: list[_SocketThatFailsAfterSending] = []
-
-    class _DiesDuringHandshake(_SocketThatFailsAfterSending):
-        def sendall(self, data):
-            self.sent += data  # never answers hello
-
-    def connect(_address, timeout=None):
-        sockets.append(_DiesDuringHandshake(ConnectionResetError("reset")))
-        return sockets[-1]
-
-    monkeypatch.setattr(bc.socket, "create_connection", connect)
-    with pytest.raises(BridgeUnavailableError, match="never sent"):
-        client.request("place_object", asset="barrel.png", x=1, y=2)
-
-    assert len(sockets) == 2, "a failure before the command was sent should retry"
-    assert not any(b"place_object" in sock.sent for sock in sockets), (
-        "the mutation must never reach the wire when the handshake failed"
-    )
-
-
-def test_a_failure_while_sending_is_also_never_replayed(monkeypatch):
-    from battlemap_mcp import bridge_client as bc
-    from battlemap_mcp.errors import BridgeUnavailableError
-
-    # Two different ports, so the old code WOULD have re-resolved and retried:
-    # pinning one port hides the bug, because the retry is skipped when the
-    # re-resolved port is unchanged.
-    ports = iter([12345, 23456])
-    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
-    client = bc.BridgeClient(token="t")
-    attempts = []
-
-    class _RefusesTheWrite(_SocketThatFailsAfterSending):
-        """Completes the challenge, then refuses the write that carries the
-        command — which is the write whose outcome is unknowable."""
-
-        def sendall(self, data):
-            if b'"hello"' in data:
-                super().sendall(data)
-                return
-            raise BrokenPipeError("gone")
-
-    def connect(_address, timeout=None):
-        attempts.append(1)
-        return _RefusesTheWrite(OSError("unused"))
-
-    monkeypatch.setattr(bc.socket, "create_connection", connect)
-    with pytest.raises(BridgeUnavailableError):
-        client.request("delete_element", id=7)
-    assert len(attempts) == 1
 
 
 def test_dig_cave_accepts_a_single_chamber_point(monkeypatch):

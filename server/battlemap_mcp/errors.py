@@ -13,7 +13,7 @@ with id 4242; known ids: [0]", "no such category", "'points' needs >= 2 [x,y]
 pairs", the whole save-in-flight explanation — was discarded at the boundary
 and the model was told nothing.
 
-Measured, not assumed: across 18 eval runs and 839 tool calls, all 15 failures
+Measured, not assumed: across hundreds of logged tool calls, every failure
 returned "Error executing tool <name>" and nothing more. A model that guessed
 an asset path was never told the path was bad, so it guessed again.
 """
@@ -88,6 +88,15 @@ class BridgeCommandError(DungeondraftMCPError):
         self.cmd = cmd
         self.params = params or {}
         super().__init__(message)
+
+
+class MapReplacedError(BridgeCommandError):
+    """The bridge refused a pinned request: another map is open now.
+
+    A tool that edits by earlier readings pins its requests to the bridge
+    instance it read (`BridgeClient.pinned`). A map load starts a new
+    instance, which refuses the request before running anything.
+    """
 
 
 # Retained so existing `except BridgeError` sites keep working.

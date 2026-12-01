@@ -26,6 +26,20 @@ Connect OpenCode installs the skills and registers the companion with
 `opencode mcp add` (OpenCode 2). With OpenCode 1 it prints the entry to paste
 into ~/.config/opencode/opencode.json instead.
 
+Linux .deb (64-bit Intel/AMD, Debian or Ubuntu):
+  sudo apt install ./battlemap-mcp_<version>_amd64.deb
+The program goes in /opt/battlemap-mcp, with the command battlemap-mcp on
+your PATH; there is no archive to extract or keep. The package sets up nothing
+for you: as yourself, not with sudo, and with Dungeondraft closed, run
+  battlemap-mcp install
+  battlemap-mcp setup --client claude-code
+(or codex, or opencode). install copies the mod into your mods folder; no
+separate mod ZIP is needed. Enable it as below, then run
+  battlemap-mcp doctor --live --brief
+To update, apt install the next release's .deb, then run both commands again
+with --force. sudo apt remove battlemap-mcp removes the program and leaves
+your settings, the mod and the skills.
+
 Choose the client you use. Setup installs skills and registers this executable;
 it does not install the mod or change Dungeondraft settings. Install the separate
 matching mod ZIP. In Dungeondraft, Mods > Browse must select the folder
@@ -39,6 +53,11 @@ Then run setup --force --client claude-code. Keep the old companion until setup
 succeeds. --force updates skills; it cannot overwrite Claude's existing entry.
 Repeating Connect at the same path is harmless. Do not mix _internal or .pkg files
 from different versions. Keep the entire companion folder together when updating.
+A downloaded companion folder can update itself: ask your AI assistant to update
+it, or run the program with update (for example, battlemap-mcp update). It
+asks before it changes anything, unpacks the new version into a versions folder
+inside the companion folder, and starts it with your next chat. Replacing the
+folder by hand, as above, still works.
 Linux has been validated on Ubuntu 24.04 under WSL2 only. Run the Linux editor
 and AI client in the same Linux environment, and see
 https://knownframe.com/battlemap-mcp/docs/linux/ for details.

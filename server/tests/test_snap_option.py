@@ -1,5 +1,3 @@
-"""Runtime behavior and validation."""
-
 from __future__ import annotations
 
 import pytest
@@ -40,6 +38,7 @@ def bridge(monkeypatch):
     state["replies"] = replies
     monkeypatch.setattr(server.bridge, "request", request)
     monkeypatch.setattr(server, "_SCATTERED", set())
+    monkeypatch.setattr(server, "_scattered_on", None)
     return state, sent
 
 
@@ -190,7 +189,6 @@ def test_grid_falls_back_to_the_vanilla_grid_of_each_tool(bridge):
 
 
 def test_isometric_snaps_like_horizontal_hex_where_the_mod_does(bridge):
-    """Runtime behavior and validation."""
     from battlemap_mcp import snapping
 
     state, sent = bridge
@@ -222,7 +220,6 @@ def _panel_placements(value):
 
 
 def test_get_snap_settings_reports_the_users_placements_choice(bridge):
-    """Runtime behavior and validation."""
     _panel_placements("auto")
     report = server.get_snap_settings()
     assert report["placements"] == {"value": "auto", "source": "panel"}
@@ -234,12 +231,6 @@ def test_get_snap_settings_says_exact_placements_need_auto(bridge):
     report = server.get_snap_settings()
     assert report["placements"] == {"value": "none", "source": "default"}
     assert "snap='auto'" in report["placements_note"]
-
-
-def test_the_none_option_is_described_as_opt_out_not_the_norm():
-    doc = " ".join((server.get_snap_settings.__doc__ or "").split())
-    assert "only when the user asks for exact" in doc
-    assert "only when the user asks for exact" in server.SNAP_HELP
 
 
 def _scatter(state, ids):

@@ -62,15 +62,33 @@ def refusal(request_id: object) -> bytes:
     )
 
 
+INITIALIZED = "notifications/initialized"
+
+
+def _message(line: bytes) -> dict | None:
+    try:
+        message = json.loads(line)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return message if isinstance(message, dict) else None
+
+
 def relay(
-    source: BinaryIO, forward: Callable[[bytes], None], reply: Callable[[bytes], None]
+    source: BinaryIO,
+    forward: Callable[[bytes], None],
+    reply: Callable[[bytes], None],
+    on_initialized: Callable[[], None] | None = None,
 ) -> None:
     """Copy `source` to `forward` line by line, answering early discover probes.
 
     Only requests before the first non-discover one are inspected, so the SDK
-    is still the only writer once it has anything to say.
+    is still the only writer once it has anything to say. `on_initialized`
+    runs once, when the client sends `notifications/initialized`: a client
+    sends that only after it has the server's answer to `initialize`, so it
+    is the proof that this companion started and spoke MCP.
     """
     opened = False
+    waiting = on_initialized is not None
     for line in iter(source.readline, b""):
         if not opened:
             request = _request(line)
@@ -80,6 +98,14 @@ def relay(
             if request is not None:
                 opened = True
         forward(line)
+        if waiting and opened:
+            message = _message(line)
+            if message is not None and message.get("method") == INITIALIZED:
+                waiting = False
+                try:
+                    on_initialized()  # type: ignore[misc]
+                except Exception:  # noqa: BLE001 - a hook must never stop the relay
+                    pass
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -88,7 +114,7 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[os.write(fd, view) :]
 
 
-def install() -> threading.Thread:
+def install(on_initialized: Callable[[], None] | None = None) -> threading.Thread:
     """Put the relay between the process's stdin and the MCP server.
 
     The real stdin moves to a private descriptor read by a thread; fd 0
@@ -112,7 +138,7 @@ def install() -> threading.Thread:
     def run() -> None:
         try:
             with os.fdopen(original, "rb") as source:
-                relay(source, lambda data: _write_all(write_end, data), reply)
+                relay(source, lambda data: _write_all(write_end, data), reply, on_initialized)
         except OSError:
             pass
         finally:

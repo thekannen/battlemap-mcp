@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import json
+import re
 import sys
 from pathlib import Path, PurePath
 
@@ -10,6 +11,8 @@ LEGAL_PREFIXES = ("license", "copying", "notice")
 # package named `licenses`, and matching on any path part copied its sources
 # and their __pycache__ into every companion: bytecode that differs per build.
 CODE_SUFFIXES = (".py", ".pyc", ".pyi", ".pyd", ".so")
+# The companion itself, installed from the wheel with its bundled bridge.
+PROJECT = "battlemap-mcp"
 
 
 def is_notice(file: PurePath) -> bool:
@@ -29,6 +32,10 @@ def main(out: Path) -> None:
     records = []
     for dist in importlib.metadata.distributions():
         name = dist.metadata["Name"]
+        if re.sub(r"[-_.]+", "-", name).lower() == PROJECT:
+            # Not third-party. Copying the bridge's LICENSE also made a
+            # second bridge payload folder, which smoke() refuses.
+            continue
         record = {
             "name": name,
             "version": dist.version,
@@ -40,7 +47,12 @@ def main(out: Path) -> None:
             if is_notice(file):
                 source = Path(dist.locate_file(file))
                 if source.is_file():
-                    target = out / "THIRD_PARTY_NOTICES" / name / Path(*file.parts[-2:])
+                    # The whole path inside the distribution, so two
+                    # vendored a/x/LICENSE and b/x/LICENSE stay apart. A
+                    # file outside site-packages (../../bin/...) keeps its
+                    # remaining parts, never climbing out of the folder.
+                    parts = [p for p in file.parts if p not in ("..", ".")]
+                    target = out / "THIRD_PARTY_NOTICES" / name / Path(*parts)
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(source.read_bytes())
                     record["notices"].append(target.relative_to(out).as_posix())

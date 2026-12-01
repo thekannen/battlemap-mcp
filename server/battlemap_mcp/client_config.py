@@ -39,17 +39,20 @@ def registration_argv(client: str, executable: Path) -> list[str]:
 
 def validate_launcher(executable: Path) -> None:
     """Refuse uv cache launchers that can disappear on cache cleanup."""
-    candidates = (executable.absolute(), executable.resolve())
+    if any(in_uv_cache(path) for path in (executable.absolute(), executable.resolve())):
+        raise ValueError(
+            "Cannot register a disposable uv cache launcher. Use uv tool install "
+            "battlemap-mcp, then run its persistent battlemap-mcp launcher; "
+            "or supply --server-executable with a durable launcher."
+        )
+
+
+def in_uv_cache(path: Path) -> bool:
+    """Whether a path is inside uv's cache, where `uvx` builds its environments."""
+    if any(re.fullmatch(r"(?:archive|tools)-v\d+", part.lower()) for part in path.parts):
+        return True
     cache = os.environ.get("UV_CACHE_DIR")
-    for candidate in candidates:
-        if any(
-            re.fullmatch(r"(?:archive|tools)-v\d+", part.lower()) for part in candidate.parts
-        ) or (cache and candidate.is_relative_to(Path(cache).expanduser().resolve())):
-            raise ValueError(
-                "Cannot register a disposable uv cache launcher. Use uv tool install "
-                "battlemap-mcp, then run its persistent battlemap-mcp launcher; "
-                "or supply --server-executable with a durable launcher."
-            )
+    return bool(cache and path.is_relative_to(Path(cache).expanduser().resolve()))
 
 
 def register_client(

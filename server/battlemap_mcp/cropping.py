@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from typing import Any
 
-WOXELS_PER_TILE = 256
+from .geometry import WOXELS_PER_TILE, point_in_polygon
 
 # Kinds list_elements can enumerate, and how each one's extent is read.
 POINT_KINDS = ("walls", "paths", "roofs")
@@ -72,21 +72,9 @@ def _place_points(points: Sequence[Sequence[float]], loop: bool, window: Rect) -
     if len(points) > 2 and loop:
         # A closed shape can surround the window without touching it.
         x0, y0, x1, y1 = window
-        if _contains(points, ((x0 + x1) / 2, (y0 + y1) / 2)):
+        if point_in_polygon((x0 + x1) / 2, (y0 + y1) / 2, [p[:2] for p in points]):
             return "crossing"
     return "outside"
-
-
-def _contains(polygon: Sequence[Sequence[float]], point: Sequence[float]) -> bool:
-    inside = False
-    px, py = point
-    j = len(polygon) - 1
-    for i, (xi, yi) in enumerate(polygon):
-        xj, yj = polygon[j][0], polygon[j][1]
-        if (yi > py) != (yj > py) and px < (xj - xi) * (py - yi) / (yj - yi) + xi:
-            inside = not inside
-        j = i
-    return inside
 
 
 def _place_box(box: Sequence[float], window: Rect) -> str:

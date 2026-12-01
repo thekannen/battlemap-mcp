@@ -1,8 +1,9 @@
-"""The companion cannot update itself, so it must say when a newer release exists."""
+"""The companion must say when a newer release exists, and how this install updates."""
 
 from __future__ import annotations
 
 import json
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -83,11 +84,12 @@ def test_background_notice_reaches_ping_and_get_status(monkeypatch, state):
     monkeypatch.setattr(updates, "_started", False)
     monkeypatch.setattr(updates, "_result", None)
     monkeypatch.setattr(updates, "latest", lambda: "99.0.0")
+    monkeypatch.setattr(updates, "share_with_panel", lambda found: None)
     updates.start_background_check()
-    for _ in range(100):
-        if updates.available():
-            break
+    deadline = time.monotonic() + 10
+    while not updates.available() and time.monotonic() < deadline:
         time.sleep(0.01)
+    assert updates.available(), "the background check did not finish within 10s"
     status = server._add_update_notice({"map_open": True})
     assert status["update_available"]["latest"] == "99.0.0"
     assert server._add_update_notice("not a dict") == "not a dict"
@@ -123,7 +125,6 @@ def test_check_connection_is_quiet_when_current(monkeypatch, capsys, state):
     ],
 )
 def test_the_notice_links_this_computers_files(system, machine, companion):
-    """Runtime behavior and validation."""
     base = "https://github.com/thekannen/battlemap-mcp/releases/download/v1.2.0/"
     links = updates.downloads("1.2.0", system, machine)
     assert links["mod"] == base + "battlemap-mcp-mod-1.2.0.zip"
@@ -155,7 +156,6 @@ def test_the_notice_message_names_the_files(monkeypatch):
     ],
 )
 def test_the_notice_follows_how_it_was_installed(path, channel):
-    """Runtime behavior and validation."""
     assert updates.install_channel(path) == channel
     message = updates.notice("1.1.1", "1.2.0", channel)["message"]
     if channel == "claude-code-plugin":
@@ -164,3 +164,136 @@ def test_the_notice_follows_how_it_was_installed(path, channel):
         assert "battlemap-mcp-1.2.0.mcpb" in message
     else:
         assert "companion" in message
+
+
+def python_install(tmp_path, *prefix_parts, marker=None, site="site-packages"):
+    """A package installed into a Python environment, as pip and uv lay it out."""
+    prefix = tmp_path.joinpath(*prefix_parts)
+    package = prefix / "lib" / "python3.12" / site / "battlemap_mcp"
+    package.mkdir(parents=True)
+    if marker:
+        (prefix / marker).write_text("")
+    return {
+        "executable": str(prefix / "bin" / "python"),
+        "package": package / "updates.py",
+        "prefix": prefix,
+    }
+
+
+@pytest.mark.parametrize(
+    "parts, marker, channel, command, site",
+    [
+        (("venv",), None, "pip", "-m pip install --upgrade battlemap-mcp", "site-packages"),
+        (("system",), None, "pip", "-m pip install --upgrade battlemap-mcp", "dist-packages"),
+        (
+            ("cache", "archive-v0", "AbC"),
+            None,
+            "uvx",
+            "uvx battlemap-mcp@latest",
+            "site-packages",
+        ),
+        (
+            ("tools", "battlemap-mcp"),
+            "uv-receipt.toml",
+            "uv-tool",
+            "uv tool upgrade battlemap-mcp",
+            "site-packages",
+        ),
+        (
+            ("venvs", "x"),
+            "pipx_metadata.json",
+            "pipx",
+            "pipx upgrade battlemap-mcp",
+            "site-packages",
+        ),
+    ],
+)
+def test_a_python_install_is_told_to_upgrade_with_its_own_tool(
+    monkeypatch, tmp_path, parts, marker, channel, command, site
+):
+    """Someone who installed from PyPI has no companion folder to replace."""
+    monkeypatch.delenv("UV_CACHE_DIR", raising=False)
+    install = python_install(tmp_path, *parts, marker=marker, site=site)
+    assert updates.install_channel(**install) == channel
+    notice = updates.notice("1.5.0", "1.6.0", channel)
+    message = notice["message"]
+    assert command in message
+    # The mod comes from the new package, and still has to be installed.
+    assert "install the bridge" in message and "Dungeondraft" in message
+    assert "companion" not in message and ".tar.gz" not in message
+    assert "mod ZIP" not in message and "downloads" not in notice
+
+
+def test_a_relocated_uv_cache_is_still_uvx(monkeypatch, tmp_path):
+    install = python_install(tmp_path, "elsewhere", "environment")
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "elsewhere"))
+    assert updates.install_channel(**install) == "uvx"
+
+
+def test_a_source_checkout_is_not_a_python_install(tmp_path):
+    channel = updates.install_channel(
+        str(tmp_path / "venv" / "bin" / "python"),
+        package=tmp_path / "checkout" / "server" / "battlemap_mcp" / "updates.py",
+        prefix=tmp_path / "venv",
+    )
+    assert channel == "download"
+
+
+def test_a_frozen_companion_is_a_download_whatever_its_folder(monkeypatch, tmp_path):
+    install = python_install(tmp_path, "venv")
+    monkeypatch.setattr(updates.sys, "frozen", True, raising=False)
+    assert updates.install_channel(**install) == "download"
+
+
+def test_check_connection_gives_a_pip_user_the_pip_command(monkeypatch, capsys, state):
+    monkeypatch.setattr(updates, "latest", lambda: "99.0.0")
+    monkeypatch.setattr(updates, "install_channel", lambda: "uv-tool")
+    cli._report_update()
+    output = capsys.readouterr().out
+    assert "UPDATE AVAILABLE" in output and updates.RELEASES_URL in output
+    assert "uv tool upgrade battlemap-mcp" in " ".join(output.split())
+    assert "companion" not in output and "mod ZIP" not in output
+
+
+def test_check_connection_prints_a_downloads_links_whole(monkeypatch, capsys, state):
+    monkeypatch.setattr(updates, "latest", lambda: "99.0.0")
+    monkeypatch.setattr(updates, "install_channel", lambda: "download")
+    cli._report_update()
+    words = capsys.readouterr().out.split()
+    assert any(word.startswith(updates.downloads("99.0.0")["mod"]) for word in words)
+
+
+def test_a_deb_started_through_its_usr_bin_link_is_still_a_deb(
+    monkeypatch, tmp_path, create_file_symlink_or_skip
+):
+    folder = tmp_path / "opt" / "battlemap-mcp"
+    folder.mkdir(parents=True)
+    (folder / "battlemap-mcp").write_text("")
+    (folder / updates.DEB_MARKER).write_text("")
+    link = tmp_path / "usr" / "bin" / "battlemap-mcp"
+    link.parent.mkdir(parents=True)
+    create_file_symlink_or_skip(link, folder / "battlemap-mcp")
+    monkeypatch.setattr(updates.sys, "frozen", True, raising=False)
+    assert updates.install_channel(str(link)) == "deb"
+
+
+def test_a_frozen_build_without_a_production_key_gets_download_links(monkeypatch, no_trusted_keys):
+    monkeypatch.setattr(updates.sys, "frozen", True, raising=False)
+    found = updates.notice("1.5.0", "1.6.0", "download")
+    assert "one_step" not in found
+    assert "downloads" in found and "Ask me to update" not in found["message"]
+
+
+def test_a_failed_daily_check_leaves_the_panels_notice_alone(monkeypatch, tmp_path):
+    notice_file = tmp_path / "update-notice.json"
+    notice_file.write_text("old notice")
+    monkeypatch.setenv(updates.OPT_OUT, "1")
+    monkeypatch.setattr(updates, "notice_path", lambda: notice_file)
+    monkeypatch.setattr(updates, "_started", False)
+    monkeypatch.setattr(updates, "_result", None)
+    monkeypatch.setattr(updates, "latest", lambda: None)
+    updates.start_background_check()
+    for thread in threading.enumerate():
+        if thread.name == "update-check":
+            thread.join(10)
+    assert notice_file.read_text() == "old notice"

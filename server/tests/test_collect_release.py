@@ -5,6 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.test_release_packages import release_module
+
 SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "collect_release.py"
 PLATFORMS = ("windows-x64", "macos-x64", "macos-arm64", "linux-x64")
 
@@ -19,6 +21,9 @@ def fixture_artifacts(tmp_path):
     common = source / "linux-x64"
     (common / "battlemap-mcp-mod-0.2.0.zip").write_bytes(b"mod")
     (common / "battlemap_mcp-0.2.0-py3-none-any.whl").write_bytes(b"wheel")
+    (common / "battlemap_mcp-0.2.0.tar.gz").write_bytes(b"sdist")
+    # Named as the builder names it, so the two cannot drift apart.
+    (common / release_module().deb_name("0.2.0")).write_bytes(b"deb")
     return source
 
 
@@ -35,6 +40,7 @@ def collect(source, output, *extra):
         ],
         capture_output=True,
         text=True,
+        timeout=60,
     )
 
 
@@ -44,7 +50,9 @@ def test_assembly_only_includes_named_release_assets_and_hashes(tmp_path):
     output = tmp_path / "release"
     result = collect(source, output)
     assert result.returncode == 0, result.stderr
-    assert len(list(output.iterdir())) == 7
+    assert len(list(output.iterdir())) == 9
+    assert (output / "battlemap-mcp_0.2.0_amd64.deb").read_bytes() == b"deb"
+    assert (output / "battlemap_mcp-0.2.0.tar.gz").read_bytes() == b"sdist"
     for line in (output / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split("  ")
         assert hashlib.sha256((output / name).read_bytes()).hexdigest() == digest
@@ -79,9 +87,24 @@ def test_platform_subset_collects_only_those_companions(tmp_path):
     assert result.returncode == 0, result.stderr
     names = sorted(p.name for p in output.iterdir())
     assert not [n for n in names if "macos" in n]
-    assert len(names) == 5
+    assert len(names) == 7
     sums = (output / "SHA256SUMS").read_text()
     assert "windows-x64" in sums and "linux-x64" in sums and "macos" not in sums
+
+
+def test_a_linux_release_without_its_deb_is_refused(tmp_path):
+    source = fixture_artifacts(tmp_path)
+    (source / "linux-x64" / "battlemap-mcp_0.2.0_amd64.deb").unlink()
+    result = collect(source, tmp_path / "release", "--platform", "linux-x64")
+    assert result.returncode != 0 and "amd64.deb" in result.stderr
+    assert not (tmp_path / "release").exists()
+
+
+def test_no_deb_is_expected_without_the_linux_companion(tmp_path):
+    source = fixture_artifacts(tmp_path)
+    (source / "linux-x64" / "battlemap-mcp_0.2.0_amd64.deb").unlink()
+    result = collect(source, tmp_path / "release", "--platform", "windows-x64")
+    assert result.returncode == 0, result.stderr
 
 
 # --- the release page's "What's new" -----------------------------------------
@@ -126,6 +149,7 @@ def _summary(tmp_path, changelog=CHANGELOG, version="0.2.0", out=None):
         ],
         capture_output=True,
         text=True,
+        timeout=60,
     )
     return result, out
 

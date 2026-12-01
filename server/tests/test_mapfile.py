@@ -113,7 +113,6 @@ def test_what_a_render_cannot_show():
 
 
 def test_reversed_doors_and_windows_are_counted():
-    """Runtime behavior and validation."""
     s = mapfile.summarise(_map(), INSTALLED)
     portals = s["levels"][0]["portals"]
     assert (portals["doors"], portals["windows"], portals["vtt_reversed"]) == (1, 1, 1)
@@ -243,3 +242,119 @@ def test_a_local_trace_path_is_still_checked(tmp_path):
         raw["header"]["editor_state"] = {"trace_image": {"image": image}}
         warnings = mapfile.summarise(raw, {})["warnings"]
         assert any("trace image is missing" in w for w in warnings) is missing, warnings
+
+
+# --- Malformed maps -------------------------------------------
+# A downloaded or hand-edited map reached the model as "failed unexpectedly".
+# A map whose size cannot be read is refused by name; junk in one element is
+# skipped, so the rest of the summary still arrives. Python's json reads NaN
+# and Infinity, so those are in play too.
+
+
+def _write(tmp_path, data, name="bad.dungeondraft_map"):
+    target = tmp_path / name
+    target.write_text(data if isinstance(data, str) else json.dumps(data))
+    return target
+
+
+@pytest.fixture
+def no_packs(monkeypatch):
+    monkeypatch.setattr(server.pack_contents, "discover", lambda folder: {"packs": {}})
+
+
+@pytest.mark.parametrize(
+    "world",
+    [
+        {"width": "x", "height": 1, "levels": {}},
+        {"width": 2, "height": [1], "levels": {}},
+        {"width": float("nan"), "height": 1, "levels": {}},
+        {"width": float("inf"), "height": 1, "levels": {}},
+        {"width": -3, "height": 1, "levels": {}},
+    ],
+)
+def test_an_unreadable_size_is_a_map_file_error(tmp_path, no_packs, world):
+    raw = _map()
+    raw["world"] = world
+    with pytest.raises(mapfile.MapFileError, match="size"):
+        mapfile.summarise(raw, None)
+    with pytest.raises(server.ValidationError, match="size"):
+        server.inspect_map_file(str(_write(tmp_path, raw)))
+
+
+def test_deeply_nested_json_is_a_map_file_error(tmp_path, no_packs):
+    target = _write(tmp_path, "[" * 100_000)
+    with pytest.raises(mapfile.MapFileError):
+        mapfile.load(target)
+    with pytest.raises(server.ValidationError):
+        server.inspect_map_file(str(target))
+
+
+def test_deep_nesting_inside_a_valid_world_is_a_map_file_error(tmp_path, no_packs):
+    raw = _map()
+    deep: dict = {}
+    node = deep
+    for _ in range(900):  # parses, but walking it recurses past the limit
+        node["x"] = {}
+        node = node["x"]
+    raw["world"]["levels"]["0"]["water"] = deep
+    target = _write(tmp_path, raw)
+    try:
+        mapfile.load(target)
+    except mapfile.MapFileError:
+        pytest.skip("this Python's json refused the depth outright")
+    with pytest.raises(server.ValidationError):
+        server.inspect_map_file(str(target))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"objects": [{"texture": "res://a.png", "layer": float("nan")}]},
+        {"objects": [{"texture": "res://a.png", "layer": float("inf")}]},
+        {"objects": [{"texture": "res://a.png", "layer": "x"}]},
+        {"objects": [{"texture": "res://a.png", "scale": "Vector2( 1e999, x"}]},
+        {"objects": [{"texture": "res://a.png", "scale": "Vector2("}]},
+        {"objects": [{"texture": ["not", "a", "string"]}]},
+        {"paths": [{"texture": "res://p.png", "width": "x"}]},
+        {"paths": [{"texture": "res://p.png", "width": float("nan")}]},
+        {"lights": [{"range": float("nan")}]},
+        {"materials": {"-400": [{"bitmap": "PoolByteArray( x )"}]}},
+        {"materials": ["not", "a", "dict"]},
+        {"terrain": {"enabled": True, "splat": "PoolByteArray( 999999999999999999999 )"}},
+        {"walls": [{"portals": "nope"}]},
+        {"environment": ["x"]},
+    ],
+)
+def test_junk_in_one_element_is_skipped_not_raised(overrides):
+    summary = mapfile.summarise(_map(**overrides), None)
+    assert summary["size_tiles"] == [2, 1]
+    # Every number in the summary must be one JSON can carry.
+    json.dumps(summary, allow_nan=False)
+
+
+def test_a_non_dict_level_list_and_world_shapes_are_tolerated():
+    raw = _map()
+    raw["world"]["levels"] = ["not a level", {"label": "L1"}]
+    assert [level["id"] for level in mapfile.summarise(raw, None)["levels"]] == ["1"]
+    raw["world"]["levels"] = "nope"
+    assert mapfile.summarise(raw, None)["levels"] == []
+    raw["header"] = ["not", "a", "dict"]
+    assert mapfile.summarise(raw, None)["packs"] == []
+
+
+def test_a_map_whose_label_holds_a_raw_control_character_is_read(tmp_path):
+    # Dungeondraft (Godot) writes control characters other than \n, \t... raw.
+    data = _map()
+    data["world"]["levels"]["0"]["texts"] = [{"text": "a\x01b"}]
+    path = tmp_path / "labels.dungeondraft_map"
+    path.write_bytes(json.dumps(data).replace("\\u0001", "\x01").encode("utf-8"))
+    assert b"a\x01b" in path.read_bytes()
+    assert mapfile.load(path)["world"]["levels"]["0"]["texts"][0]["text"] == "a\x01b"
+
+
+def test_a_label_with_godots_vertical_tab_escape_is_read():
+    # Godot writes a vertical tab as \v, which JSON has no escape for
+    # (measured on Linux: prepare_map_with_packs stopped on "Invalid \escape").
+    # An escaped backslash before a v is a backslash and a v, not a tab.
+    text = '{"a": "x\\vy", "b": "x\\\\vy", "c": "x\\\\\\vy"}'
+    assert mapfile.loads(text) == {"a": "x\vy", "b": "x\\vy", "c": "x\\\vy"}

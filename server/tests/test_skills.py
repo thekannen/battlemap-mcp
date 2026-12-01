@@ -18,6 +18,7 @@ def run_checker(root: Path) -> subprocess.CompletedProcess[str]:
         check=False,
         capture_output=True,
         text=True,
+        timeout=60,
     )
 
 
@@ -959,7 +960,6 @@ def test_the_build_loop_picks_packs_by_subject_rather_than_all_of_them():
 
 
 def test_the_build_loop_requires_a_checkpoint_to_be_a_real_save():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "is_backup" in prose
     assert "map_file" in prose
@@ -968,7 +968,6 @@ def test_the_build_loop_requires_a_checkpoint_to_be_a_real_save():
 
 
 def test_the_build_loop_forbids_summarising_a_validator_as_clean():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "never summarise them as" in prose
     assert "`ok: false`" in prose
@@ -977,14 +976,12 @@ def test_the_build_loop_forbids_summarising_a_validator_as_clean():
 
 
 def test_the_build_loop_makes_the_planning_choice_visible():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "Say which way you went" in prose
     assert "never visibly exercised" in prose
 
 
 def test_the_build_loop_requires_supporting_props_in_the_same_pass():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "carries its meaning through its neighbours" in prose
     assert "map zoom" in prose
@@ -1032,7 +1029,6 @@ def test_the_public_skills_make_no_claims_about_which_assets_are_installed():
 
 
 def test_the_build_loop_chooses_its_tools_before_its_assets():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "Choose the tools before you choose the assets" in prose
     for named in (
@@ -1048,7 +1044,6 @@ def test_the_build_loop_chooses_its_tools_before_its_assets():
 
 
 def test_interiors_does_not_claim_a_pattern_floor_sits_above_objects():
-    """Runtime behavior and validation."""
     prose = _prose("skills/battlemap-interiors/SKILL.md")
     assert "Floor patterns sit on 100" not in prose
     assert "ABSOLUTE" in prose
@@ -1057,7 +1052,6 @@ def test_interiors_does_not_claim_a_pattern_floor_sits_above_objects():
 
 
 def test_the_build_loop_treats_junction_posts_as_a_workaround():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "Do not add posts automatically" in prose
     assert "Prefer one continuous polyline" in prose
@@ -1065,7 +1059,6 @@ def test_the_build_loop_treats_junction_posts_as_a_workaround():
 
 
 def test_the_build_loop_checks_under_a_roof_before_calling_a_building_done():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "A roof hides the room it covers" in prose
     assert "RIDGE line and a width" in prose
@@ -1073,7 +1066,6 @@ def test_the_build_loop_checks_under_a_roof_before_calling_a_building_done():
 
 
 def test_environments_requires_a_crossing_to_be_one_span():
-    """Runtime behavior and validation."""
     prose = _prose("skills/battlemap-environments/SKILL.md")
     assert "A crossing is one span" in prose
     assert "visible seam" in prose
@@ -1081,7 +1073,6 @@ def test_environments_requires_a_crossing_to_be_one_span():
 
 
 def test_the_build_loop_teaches_path_end_treatments():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     for flag in ("fade_in", "fade_out", "grow", "shrink"):
         assert flag in prose, flag
@@ -1089,7 +1080,6 @@ def test_the_build_loop_teaches_path_end_treatments():
 
 
 def test_the_build_loop_looks_for_a_prefab_before_hand_composing():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "Look for a prefab before hand-composing" in prose
     assert "list_prefabs" in prose
@@ -1097,7 +1087,6 @@ def test_the_build_loop_looks_for_a_prefab_before_hand_composing():
 
 
 def test_the_build_loop_has_a_delivery_step():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "Deliver it" in prose
     assert "add_text" in prose
@@ -1106,7 +1095,6 @@ def test_the_build_loop_has_a_delivery_step():
 
 
 def test_environments_carves_caves_rather_than_building_them():
-    """Runtime behavior and validation."""
     prose = _prose("skills/battlemap-environments/SKILL.md")
     assert "Caves are carved, not built" in prose
     assert "A single point is a chamber" in prose
@@ -1115,7 +1103,6 @@ def test_environments_carves_caves_rather_than_building_them():
 
 
 def test_the_build_loop_plans_levels_and_roof_ridges():
-    """Runtime behavior and validation."""
     prose = _prose("skills/_shared/build-loop.md")
     assert "A second floor is a plan, not an afterthought" in prose
     assert "share the map's COORDINATES" in prose or "shares the map's COORDINATES" in prose
@@ -1321,7 +1308,6 @@ def test_build_loop_reviews_rooms_at_token_zoom_and_checks_taste_early():
 
 
 def test_vtt_rebuild_imports_structure_and_rebuilds_art_by_eye():
-    """Runtime behavior and validation."""
     text = (REPOSITORY_ROOT / "skills" / "battlemap-vtt-rebuild" / "SKILL.md").read_text(
         encoding="utf-8"
     )
@@ -1342,7 +1328,6 @@ def test_vtt_rebuild_imports_structure_and_rebuilds_art_by_eye():
 
 
 def test_vtt_rebuild_makes_a_faithful_copy_the_default():
-    """Runtime behavior and validation."""
     text = (REPOSITORY_ROOT / "skills" / "battlemap-vtt-rebuild" / "SKILL.md").read_text(
         encoding="utf-8"
     )
@@ -1371,7 +1356,6 @@ def test_vtt_rebuild_makes_a_faithful_copy_the_default():
 
 
 def test_the_build_loop_says_which_way_closed_goes():
-    """Runtime behavior and validation."""
     loop = (REPOSITORY_ROOT / "skills" / "_shared" / "build-loop.md").read_text(encoding="utf-8")
     assert "Leave its `closed`\nunset" in loop
     assert "openable door" in loop

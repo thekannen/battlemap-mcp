@@ -2,10 +2,10 @@ var script_class = "tool"
 
 const HOST := "127.0.0.1"
 const PORT := 8787
-# A process launched by the evaluator gets a dedicated, exact listener. This
-# must not fall back to PORT_SCAN: a fallback can point the evaluator's client
+# A process launched with its own port gets a dedicated, exact listener. This
+# must not fall back to PORT_SCAN: a fallback can point that process's client
 # at the user's shared bridge when the requested endpoint was unavailable.
-const EVALUATOR_PORT_ENV := "BATTLEMAP_MCP_LISTEN_PORT"
+const LISTEN_PORT_ENV := "BATTLEMAP_MCP_LISTEN_PORT"
 # How many ports past PORT to try. Each map opened orphans the previous
 # instance's listener (see start()), so a long session walks up this range.
 const PORT_SCAN := 10
@@ -19,6 +19,8 @@ const TOKEN_FILE := "mcp_bridge_token"
 const CONFIG_FILE := "mcp_bridge_config.json"
 
 const SETTINGS_FILE := "mcp_bridge_settings.json"
+
+const UPDATE_NOTICE_FILE := "update-notice.json"
 const PANEL_ICON := "icons/mcp_bridge.png"
 
 # Maps saved through the bridge land in a named subdirectory of Dungeondraft's
@@ -32,6 +34,8 @@ const SAVE_SUBDIR := "battlemap-mcp"
 const MAX_LINE_BYTES := 1048576
 const READ_BYTES_PER_UPDATE := 131072
 const READ_BYTES_PER_CONN := 65536
+
+const MAX_JSON_DEPTH := 64
 
 const MAX_CONNS := 8
 const MAX_TOTAL_BUFFER_BYTES := 4194304
@@ -56,6 +60,16 @@ const TRANSFORM_CMDS := ["move_element", "modify_object"]
 const DELETE_CMDS := ["delete_element"]
 
 const MAX_BATCH_ITEMS := 100
+# Stroke commands rasterise on the editor thread, which also serves the socket,
+# so their work is bounded before anything changes. The budget
+# is cells or pixels tested; about 1 s of GDScript on the measuring Mac.
+const MAX_STROKE_POINTS := 500
+const STROKE_WORK_BUDGET := 400000
+
+const MAX_FILL_POINTS := 2000
+
+const MAX_MATERIAL_SIZE := 6
+const MAX_TEXT_SIZE := 512
 
 const MAX_FILE_BATCH_ITEMS := 1000
 # scatter_objects' avoid_rects, each checked on every attempt.
@@ -153,6 +167,11 @@ var _save_started_ms := 0
 var _save_begins := 0
 var _last_save_path := ""
 var _saves_seen := 0
+# Map edits this bridge made since the last finished save, and the sessions
+# that made them, so open_map can refuse to throw them away. Edits made
+# by hand in Dungeondraft are not seen here.
+var _unsaved_edits := 0
+var _unsaved_sessions := {}
 
 var _save_stale_path := ""
 
@@ -174,7 +193,7 @@ const LAYER_STEP := 100
 const SAFE_DURING_SAVE := [
 	"ping", "get_status", "set_verbose", "log_marker",
 	"list_asset_categories", "list_assets", "list_asset_packs", "list_elements", "get_composition_snapshot", "get_element",
-	"preview_assets",
+	"preview_assets", "theme_terms",
 	"list_levels", "get_terrain", "get_save_directory",
 	"get_map_style", "get_cave",
 	"list_tool_controls", "list_prefabs", "get_camera", "get_recent_nodes",
@@ -184,7 +203,13 @@ const SAFE_DURING_SAVE := [
 	"get_operation",
 ]
 
-const MAP_UNCHANGED_CMDS := ["set_camera", "fit_elements", "focus_element", "save_map"]
+const MAP_UNCHANGED_CMDS := ["set_camera", "fit_elements", "focus_element", "save_map",
+	"select_elements", "clear_selection", "select_tool", "set_tool_layer",
+	"set_save_directory", "set_grid", "set_level"]
+
+# Commands whose handler pushes its own history op, so _build_op returning null
+# for them does not mean "outside history".
+const SELF_RECORDING_CMDS := ["merge_walls"]
 
 const UNSAFE_DURING_EXPORT := ["screenshot", "export_map", "preview_assets"]
 
@@ -222,6 +247,10 @@ func _release_tool(editor_tool, was_active : bool) -> void:
 		return
 	if editor_tool != null and editor_tool.has_method("Disable"):
 		editor_tool.Disable()
+		# A disabled SelectTool has no transform box, and DeselectAll on one
+		# throws inside EnableTransformBox.
+		if Global.Editor.Tools.get("SelectTool") == editor_tool:
+			_select_tool_enabled = false
 
 var _server : TCP_Server = null
 # Each entry: { "peer": StreamPeerTCP, "buf": String, "out": PoolByteArray,
@@ -231,6 +260,8 @@ var _conns := []
 var _crypto = null
 var _undo_stack := []
 var _redo_stack := []
+
+var _tree_pending := {}
 
 var _op_serial := 0
 var _lost_serial := 0
@@ -431,6 +462,15 @@ func _message_proof(role : String, c : Dictionary, payload : String) -> String:
 	var message = "dd-mcp/%d|%s|%s|%s|1|%s" % [PROTOCOL_VERSION, role, c["cnonce"], c["snonce"], payload]
 	return _hmac_sha256(_token.to_utf8(), message.to_utf8()).hex_encode()
 
+# Compare a MAC without stopping at the first differing character.
+func _same_proof(given : String, expected : String) -> bool:
+	if given.length() != expected.length():
+		return false
+	var diff := 0
+	for i in range(expected.length()):
+		diff = diff | (given.ord_at(i) ^ expected.ord_at(i))
+	return diff == 0
+
 func _valid_nonce(nonce) -> bool:
 	if typeof(nonce) != TYPE_STRING or nonce.length() != 32:
 		return false
@@ -442,16 +482,16 @@ func _valid_nonce(nonce) -> bool:
 func _random_hex(bytes : int) -> String:
 	return _crypto.generate_random_bytes(bytes).hex_encode()
 
-func _evaluator_port():
-	var configured = OS.get_environment(EVALUATOR_PORT_ENV)
+func _dedicated_port():
+	var configured = OS.get_environment(LISTEN_PORT_ENV)
 	if configured == "":
 		return null
 	if not configured.is_valid_integer():
-		print("[mcp-bridge] invalid %s; refusing to listen" % EVALUATOR_PORT_ENV)
+		print("[mcp-bridge] invalid %s; refusing to listen" % LISTEN_PORT_ENV)
 		return -1
 	var port = int(configured)
 	if port < 1024 or port > 65535:
-		print("[mcp-bridge] %s must be between 1024 and 65535; refusing to listen" % EVALUATOR_PORT_ENV)
+		print("[mcp-bridge] %s must be between 1024 and 65535; refusing to listen" % LISTEN_PORT_ENV)
 		return -1
 	return port
 
@@ -494,9 +534,9 @@ func start():
 		return
 
 	# Nothing to adopt: bind fresh. The normal bridge scans if something outside
-	# Dungeondraft holds 8787. An evaluator chooses its own port and must bind
+	# Dungeondraft holds 8787. A dedicated launch chooses its own port and must bind
 	# exactly that port; scanning would break its ownership boundary.
-	var requested_port = _evaluator_port()
+	var requested_port = _dedicated_port()
 	if requested_port == -1:
 		_register_tool()
 		return
@@ -513,7 +553,7 @@ func start():
 	if bound == -1:
 		_server = null
 		if requested_port != null:
-			print("[mcp-bridge] FAILED to listen on evaluator port %d" % requested_port)
+			print("[mcp-bridge] FAILED to listen on dedicated port %d" % requested_port)
 			_register_tool()
 			return
 		var last = PORT + PORT_SCAN - 1
@@ -539,7 +579,7 @@ func start():
 
 func _write_port_file(port : int) -> void:
 
-	if OS.get_environment(EVALUATOR_PORT_ENV) != "":
+	if OS.get_environment(LISTEN_PORT_ENV) != "":
 		return
 	var f = File.new()
 	if f.open(_state_directory().plus_file(PORT_FILE), File.WRITE) == OK:
@@ -679,10 +719,52 @@ func _flush(c : Dictionary) -> void:
 # Request handling
 # ---------------------------------------------------------------------------
 
+func _json_too_deep(text : String) -> bool:
+	# Too few brackets to nest that deep, counted natively: most requests. A
+	# sibling close-open pair never deepens, so points arrays collapse first.
+	var flat = text.replace("], [", "").replace("],[", "").replace("}, {", "").replace("},{", "")
+	if flat.length() * 2 - flat.replace("[", "").length() - flat.replace("{", "").length() \
+			<= MAX_JSON_DEPTH:
+		return false
+	var n := text.length()
+	var depth := 0
+	var i := 0
+	while i < n:
+		var ch : int = text.ord_at(i)
+		if ch == 34:
+			var j : int = text.find("\"", i + 1)
+			while j != -1:
+				var k : int = j - 1
+				while text.ord_at(k) == 92:
+					k -= 1
+				if (j - 1 - k) % 2 == 0:
+					break
+				j = text.find("\"", j + 1)
+			if j == -1:
+				return false
+			i = j
+		elif ch == 91 or ch == 123:
+			depth += 1
+			if depth > MAX_JSON_DEPTH:
+				return true
+		elif ch == 93 or ch == 125:
+			depth -= 1
+		i += 1
+	return false
+
+func _parse_peer_json(text : String):
+	if _json_too_deep(text):
+		return null
+	var parsed = JSON.parse(text)
+	return parsed.result if parsed.error == OK else null
+
 func _handle_line(c : Dictionary, line : String):
-	var parsed = JSON.parse(line)
-	var envelope = parsed.result
-	if parsed.error != OK or typeof(envelope) != TYPE_DICTIONARY:
+	if _json_too_deep(line):
+		_send(c, _err("invalid JSON request: nested deeper than %d" % MAX_JSON_DEPTH))
+		c["closing"] = true
+		return
+	var envelope = JSON.parse(line).result
+	if typeof(envelope) != TYPE_DICTIONARY:
 		_send(c, _err("invalid JSON request"))
 		return
 	if str(envelope.get("cmd", "")) == "hello":
@@ -703,6 +785,9 @@ func _handle_line(c : Dictionary, line : String):
 		# Installation paths and process identity require an authenticated caller.
 		diagnostic_ping.get("result", {}).erase("bridge_root")
 		diagnostic_ping.get("result", {}).erase("process_id")
+		# Which other mods are loaded is not needed to diagnose a connection.
+		for key in ["unofficial_patch", "soft_shadows", "animated_doors", "theme_search", "better_terrain"]:
+			diagnostic_ping.get("result", {}).erase(key)
 		_send(c, diagnostic_ping)
 		return
 	var body = envelope.get("payload", null)
@@ -710,26 +795,33 @@ func _handle_line(c : Dictionary, line : String):
 		c["bad"] += 1
 		_send(c, _err("expected an authenticated protocol %d request" % PROTOCOL_VERSION))
 		return
-	if str(envelope.get("auth", "")) != _message_proof("request", c, body):
+	if not _same_proof(str(envelope.get("auth", "")), _message_proof("request", c, body)):
 		c["bad"] += 1
 		_send(c, _err("bad or missing token"))
 		return
 	c["authenticated"] = true
 	# Consume the session before dispatch: even a pipelined duplicate cannot run.
 	c["closing"] = true
-	parsed = JSON.parse(body)
-	var req = parsed.result
+	var req = _parse_peer_json(body)
 	var resp : Dictionary
-	if parsed.error != OK or typeof(req) != TYPE_DICTIONARY:
+	if typeof(req) != TYPE_DICTIONARY:
 		resp = _err("invalid authenticated JSON request")
 	elif req.has("token"):
 		resp = _err("token fields are not accepted")
+	elif req.has("expect_instance") and str(req["expect_instance"]) != str(_instance_id):
+		# A tool that edits by earlier readings pins its requests to the
+		# instance it read; a map opened since then started this one. Refuse
+		# before anything runs, so those edits cannot reach this map.
+		resp = _err(("map_replaced: a different map is open now (this request " +
+			"was meant for bridge instance %s), so nothing was done") % str(req["expect_instance"]))
 	else:
 		if _verbose:
 			print("[mcp-bridge] >>> %s %s" % [str(req.get("cmd", "?")), _log_args(req)])
 		resp = _record_and_dispatch(req)
 		if _verbose:
 			print("[mcp-bridge] <<< %s %s" % [str(req.get("cmd", "?")), str(resp.get("ok", false))])
+
+	resp["bridge_instance"] = _instance_id
 	var response_body = _wire_json(resp)
 	_send(c, { "seq": 1, "payload": response_body, "auth": _message_proof("response", c, response_body) })
 
@@ -748,19 +840,66 @@ func _log_args(req : Dictionary) -> String:
 	parts.sort()
 	return "{" + PoolStringArray(parts).join(" ") + "}"
 
+var _wire_unsafe : RegEx = null
+
 func _wire_json(value) -> String:
 	var body = JSON.print(value)
+	if _has_non_finite(body):
+		body = JSON.print(_finite(value))
 	var bytes = body.to_utf8()
-	if not (0 in bytes):
+	if _wire_unsafe == null:
+		_wire_unsafe = RegEx.new()
+		# A \\v escape is an odd run of backslashes then v; an escaped
+		# backslash before a v (a Windows path) is not one.
+		_wire_unsafe.compile("[\\x01-\\x1f]|(?<!\\\\)(?:\\\\\\\\)*\\\\v")
+	if not (0 in bytes) and _wire_unsafe.search(body) == null:
 		return body
 	var escaped := PoolByteArray()
-	var zero_escape = "\\u0000".to_utf8()
-	for byte in bytes:
-		if byte == 0:
-			escaped.append_array(zero_escape)
+	var i := 0
+	while i < bytes.size():
+		var byte = bytes[i]
+		if byte < 0x20:
+			escaped.append_array(("\\u%04x" % byte).to_utf8())
+		elif byte == 0x5C and i + 1 < bytes.size():
+			# An escape is two bytes; only the vertical tab's needs rewriting.
+			if bytes[i + 1] == 0x76:
+				escaped.append_array("\\u000b".to_utf8())
+			else:
+				escaped.append(byte)
+				escaped.append(bytes[i + 1])
+			i += 1
 		else:
 			escaped.append(byte)
+		i += 1
 	return escaped.get_string_from_utf8()
+
+func _has_non_finite(body : String) -> bool:
+	for token in ["inf", "nan"]:
+		var at = body.find(token)
+		while at != -1:
+			if at + 3 < body.length():
+				var next = body[at + 3]
+				if next == "," or next == "]" or next == "}":
+					return true
+			at = body.find(token, at + 3)
+	return false
+
+# `value` with every non-finite float replaced by null.
+func _finite(value):
+	match typeof(value):
+		TYPE_REAL:
+			return null if is_inf(value) or is_nan(value) else value
+		TYPE_DICTIONARY:
+			var out := {}
+			for key in value:
+				out[key] = _finite(value[key])
+			return out
+		TYPE_ARRAY, TYPE_REAL_ARRAY:
+			var items := []
+			for item in value:
+				items.append(_finite(item))
+			return items
+	return value
 
 func _send(c : Dictionary, resp : Dictionary):
 	var body = _wire_json(resp)
@@ -783,12 +922,23 @@ func _record_and_dispatch(req : Dictionary) -> Dictionary:
 	var cmd = req.get("cmd", "")
 	_current_session = str(req.get("session", ""))
 
+	# A refused command changes nothing, so take no snapshots for it: the cave
+	# snapshot borrows CaveBrush, which a refusal then left alone.
+	if _edit_refusal(cmd) != null:
+		return _safe_dispatch(req)
+	# The snapshots below read `id` before any handler can check it.
+	if req.has("id") and not (typeof(req["id"]) in [TYPE_INT, TYPE_REAL]):
+		return _err("'id' must be an element id number; got " + str(req["id"]))
+
 	var pre = null
 	if cmd == "set_map_style":
 		pre = _map_style_snapshot()
+	# A node another request is moving into or out of the map this frame has
+	# no parent, and reading it logged `Parameter "ptr" is null` twice; its
+	# handler refuses it, so there is nothing to snapshot.
 	if cmd in TRANSFORM_CMDS and req.has("id"):
 		var node = Global.World.GetNodeByID(int(req["id"]))
-		if node != null:
+		if node != null and _tree_pending_error([node]) == "":
 			pre = _snapshot(node)
 
 	var pre_many = null
@@ -798,7 +948,7 @@ func _record_and_dispatch(req : Dictionary) -> Dictionary:
 			if typeof(raw_id) != TYPE_INT and typeof(raw_id) != TYPE_REAL:
 				continue
 			var many_node = Global.World.GetNodeByID(int(raw_id))
-			if many_node != null:
+			if many_node != null and _tree_pending_error([many_node]) == "":
 				pre_many[int(raw_id)] = _snapshot(many_node)
 
 	# build_room paints terrain when its floor is terrain, so it changes the
@@ -869,7 +1019,9 @@ func _record_and_dispatch(req : Dictionary) -> Dictionary:
 		# Now for what was added directly, and next frame for deferred attaches:
 		# the patch polls on a timer that may fire before the deferred call.
 		_patch_after_edit(patch_walls_before)
-		call_deferred("_patch_after_edit", patch_walls_before, patch_groups_touched)
+		# Not after open_map: next frame the world is being replaced.
+		if cmd != "open_map":
+			call_deferred("_patch_after_edit", patch_walls_before, patch_groups_touched)
 
 	if typeof(result) == TYPE_DICTIONARY and result.get("ok", false) \
 			and cmd in CREATE_CMDS and typeof(result.get("result")) == TYPE_DICTIONARY \
@@ -884,15 +1036,28 @@ func _record_and_dispatch(req : Dictionary) -> Dictionary:
 		var op = _build_op(cmd, req, result, pre, terrain_before, cave_before,
 			deleted_node, deleted_parent, pre_many, assign_mark, slots_before,
 			terrain_before2, deleted_many)
+		var changes_map = not (cmd in SAFE_DURING_SAVE) and not (cmd in CHECKPOINT_CMDS) \
+				and not (cmd in MAP_UNCHANGED_CMDS) \
+				and not (cmd == "generator_options" and not req.has("value"))
+		# An undo or redo with nothing to do, or one whose step was dropped,
+		# changed nothing, and must not make open_map ask about unsaved work.
+		var moved = cmd != "undo" and cmd != "redo" \
+				or (typeof(result.get("result")) == TYPE_DICTIONARY \
+				and (result["result"].get("undone", false) or result["result"].get("redone", false)))
+		if (changes_map and moved) or cmd == "rollback_checkpoint":
+			_unsaved_edits += 1
+			_unsaved_sessions[_current_session] = true
 		if op != null:
 			_push_undo(op)
-		elif not (cmd in SAFE_DURING_SAVE) and not (cmd in ["undo", "redo"]) \
-				and not (cmd in CHECKPOINT_CMDS) and not (cmd in MAP_UNCHANGED_CMDS):
+		elif changes_map and not (cmd in ["undo", "redo"]) and not (cmd in SELF_RECORDING_CMDS):
 			_note_unrecorded(str(cmd))
+			# Say so in the reply: the next undo reverses an OLDER step, which
+			# a caller who believed this edit was recorded would not expect.
+			if typeof(result.get("result")) == TYPE_DICTIONARY:
+				result["result"]["undoable"] = false
 		_checkpoint_warning(result)
 
-		if not (cmd in SAFE_DURING_SAVE) and not (cmd in ["undo", "redo"]) \
-				and not (cmd in CHECKPOINT_CMDS) and not (cmd in MAP_UNCHANGED_CMDS):
+		if changes_map and not (cmd in ["undo", "redo"]):
 			_discard_redo()
 
 	if typeof(result) == TYPE_DICTIONARY and result.get("ok", false) \
@@ -1007,15 +1172,29 @@ func _build_op(cmd, req, result, pre, terrain_before, cave_before = null,
 			return { "kind": "transform_many", "entries": entries }
 	return null
 
+# Why undo/redo must leave this op in history untouched, or "".
+func _history_refusal(op, undoing : bool) -> String:
+	# First: the other checks read the node's tree state, which is stale here.
+	var blocked = _tree_pending_error(_op_nodes(op))
+	if blocked == "": blocked = _wall_merge_history_error(op, undoing)
+	if blocked == "": blocked = _cave_history_error(op)
+	if blocked == "": blocked = _material_history_error(op)
+	if blocked == "": blocked = _terrain_history_error(op)
+	if blocked == "": blocked = _splat2_history_error(op, undoing)
+	if blocked == "": blocked = _prop_detach_history_error(op, undoing)
+	return blocked
+
 func _do_undo() -> Dictionary:
 	if _undo_stack.empty():
 		return _ok({ "undone": false, "reason": "nothing to undo" })
-	var blocked = _wall_merge_history_error(_undo_stack.back(), true)
-	if blocked == "": blocked = _cave_history_error(_undo_stack.back())
-	if blocked == "": blocked = _material_history_error(_undo_stack.back())
-	if blocked == "": blocked = _prop_detach_history_error(_undo_stack.back(), true)
+	var blocked = _history_refusal(_undo_stack.back(), true)
 	if blocked != "": return _err(blocked)
+	var gone = _op_gone_reason(_undo_stack.back(), true)
 	var op = _undo_stack.pop_back()
+	if gone != "":
+		_release_op(op, true)
+		return _ok({ "undone": false, "skipped": op["kind"], "reason": gone + _SKIPPED,
+			"undo_depth": _undo_stack.size() })
 	_apply_op(op, true)
 	_redo_stack.append(op)
 	return _ok({ "undone": true, "kind": op["kind"], "undo_depth": _undo_stack.size() })
@@ -1023,23 +1202,90 @@ func _do_undo() -> Dictionary:
 func _do_redo() -> Dictionary:
 	if _redo_stack.empty():
 		return _ok({ "redone": false, "reason": "nothing to redo" })
-	var blocked = _wall_merge_history_error(_redo_stack.back(), false)
-	if blocked == "": blocked = _cave_history_error(_redo_stack.back())
-	if blocked == "": blocked = _material_history_error(_redo_stack.back())
-	if blocked == "": blocked = _prop_detach_history_error(_redo_stack.back(), false)
+	var blocked = _history_refusal(_redo_stack.back(), false)
 	if blocked != "": return _err(blocked)
+	var gone = _op_gone_reason(_redo_stack.back(), false)
 	var op = _redo_stack.pop_back()
+	if gone != "":
+		_release_op(op, false)
+		return _ok({ "redone": false, "skipped": op["kind"], "reason": gone + _SKIPPED,
+			"redo_depth": _redo_stack.size() })
 	_apply_op(op, false)
 	_push_undo(op)
 	return _ok({ "redone": true, "kind": op["kind"], "redo_depth": _redo_stack.size() })
 
-func _release_op(op):
+const _SKIPPED := "; the step was dropped from history and nothing changed"
+
+# Why an op can no longer change the map, or "" when it can. Its element may
+# have been freed outside history (Dungeondraft's own Delete, a replaced
+# level), and applying it then answered success for an edit that did nothing.
+func _op_gone_reason(op, undoing : bool) -> String:
+	var kind = str(op.get("kind", ""))
+	if kind in ["create", "delete", "group", "delete_many"]:
+		if kind == "group" and op.has("terrain_before"):
+			return ""
+		var attaching = (kind in ["delete", "delete_many"]) == undoing
+		for entry in (op.get("entries", []) if kind in ["group", "delete_many"] else [op]):
+			var node = entry.get("node")
+			if not is_instance_valid(node):
+				continue
+			# Taking out needs the node still on the map under its id; Dungeondraft's
+			# own Delete unregisters it and may keep it alive for its own undo.
+			if (attaching and is_instance_valid(entry.get("parent"))) \
+					or (not attaching and Global.World.GetNodeByID(int(entry["id"])) == node):
+				return ""
+		return "the element this step changed no longer exists"
+	if kind in ["transform", "transform_many", "soft_shadow"]:
+		for entry in op.get("entries", [op]):
+			if Global.World.GetNodeByID(int(entry["id"])) != null:
+				return ""
+		return "the element this step changed no longer exists"
+	if kind == "animated_door":
+		var c = _animated_doors_controller()
+		if c == null or c.generation != op["generation"]:
+			return "Animated Doors has reloaded its doors since this step"
+	return ""
+
+# Refuse before popping history, as for caves: a terrain snapshot from
+# before a resize, or from a deleted level, restores nothing.
+func _terrain_history_error(op) -> String:
+	var img = op.get("before") if op.get("kind") == "terrain" else op.get("terrain_before")
+	if not (img is Image):
+		return ""
+	var level = _level_for_history(int(op.get("level", -1)))
+	if level == null or level.Terrain == null:
+		return "the level this terrain edit was made on no longer exists"
+	var current = level.Terrain.CloneSplatImage()
+	if current != null and current.get_size() != img.get_size():
+		return "the map was resized after this terrain edit; refusing undo/redo"
+	return ""
+
+# A step that would put back slots 4-7 on a level whose extra slots were
+# turned off since: restoring only slots 0-3 would be half the step.
+func _splat2_history_error(op, undoing : bool) -> String:
+	var prefix = "" if op.get("kind") == "terrain" else "terrain_"
+	var key = prefix + ("before2" if undoing else "after2")
+	if op.get(key) == null:
+		return ""
+	var level = _level_for_history(int(op.get("level", -1)))
+	if level == null or level.Terrain == null or _splat2_ok(level.Terrain):
+		return ""
+	return "this terrain edit used slots 4-7, which this level no longer has; refusing undo/redo"
+
+func _release_op(op, applied : bool = true):
 	if typeof(op) != TYPE_DICTIONARY:
+		return
+	# A node still waiting for its deferred removal has a parent for now; decide
+	# once the tree change has run, or the node is never freed.
+	if _tree_pending_error(_op_nodes(op)) != "":
+		call_deferred("_release_op", op, applied)
 		return
 	if op.get("kind") == "wall_merge":
 		var absorbed = op.get("absorbed")
 		if is_instance_valid(absorbed) and absorbed.get_parent() == null and not _held_by_wall_merge(absorbed, op):
 			absorbed.queue_free()
+		return
+	if not (op.get("kind") in (["delete", "delete_many"] if applied else ["create", "group"])):
 		return
 	if op.get("kind") in ["group", "delete_many"]:
 		for entry in op.get("entries", []):
@@ -1047,15 +1293,16 @@ func _release_op(op):
 			if is_instance_valid(held) and held.get_parent() == null and not _held_by_wall_merge(held, op):
 				held.queue_free()
 		return
-	if not (op.get("kind") in ["create", "delete"]):
-		return
 	var node = op.get("node")
 	if is_instance_valid(node) and node.get_parent() == null and not _held_by_wall_merge(node, op):
 		node.queue_free()
 
 func _push_undo(op):
-	_op_serial += 1
-	op["serial"] = _op_serial
+	# A redo returns an op to the top of the stack, so it keeps its serial:
+	# renumbering made rollback undo work from before its checkpoint.
+	if not op.has("serial"):
+		_op_serial += 1
+		op["serial"] = _op_serial
 	# A redo re-pushes the original op, which keeps the session that made it.
 	if not op.has("session"):
 		op["session"] = _current_session
@@ -1083,7 +1330,8 @@ func _image_bytes(value) -> int:
 
 func _snapshot_bytes(op) -> int:
 	var total := 0
-	for key in ["before", "after", "before2", "after2", "terrain_before", "terrain_before2"]:
+	for key in ["before", "after", "before2", "after2", "terrain_before", "terrain_before2",
+			"terrain_after", "terrain_after2"]:
 		total += _image_bytes(op.get(key))
 	for key in ["before", "after"]:
 		var held = op.get(key)
@@ -1118,8 +1366,14 @@ func _trim_snapshot_ops() -> void:
 		i -= 1
 
 func _discard_redo():
+	# The oldest is on top. Undone after a checkpoint that it preceded, it
+	# takes that checkpoint's map with it.
+	if not _redo_stack.empty():
+		for cp in _checkpoints.values():
+			if int(_redo_stack.back().get("serial", 0)) <= int(cp["after"]):
+				cp["lost"] = true
 	for op in _redo_stack:
-		_release_op(op)
+		_release_op(op, false)
 	_redo_stack = []
 
 func _apply_op(op, undo : bool):
@@ -1211,6 +1465,7 @@ func _detach_node(node, id : int):
 		node.get_parent().call_deferred("remove_child", node)
 		if node.has_meta("mcp_detached_renderers"):
 			call_deferred("_release_detached_prop_renderers", node)
+		_note_tree_pending(node)
 	if Global.World.HasNodeID(id):
 		Global.World.RemoveNodeID(id)
 
@@ -1219,16 +1474,46 @@ func _attach_node(node, parent, id : int, refresh : bool = true):
 		return
 	# Deferred for the same reason as _detach_node: add_child is refused while
 	# the parent is mid-setup, and the failure is not graceful.
-	if node.get_parent() == null and is_instance_valid(parent):
+	if node.get_parent() == null:
+		# The level it belonged to was deleted or replaced: registering the id
+		# would leave an element on no level that resolves and never saves.
+		if not is_instance_valid(parent):
+			return
+
+		if parent.has_method("InsertPortal") and node.get("WallDistance") != null:
+			parent.InsertPortal(node, true)
+			_note_tree_pending(node)
+			Global.World.SetNodeID(node, id)
+			return
 		parent.call_deferred("add_child", node)
 		if node.has_meta("mcp_detached_prop"):
 			call_deferred("_restore_detached_prop", node, id)
 
 		if parent.has_method("AddToSearchTable"):
 			parent.call_deferred("AddToSearchTable", node, false)
+		_note_tree_pending(node)
 	Global.World.SetNodeID(node, id)
 	if refresh and node.has_method("RemakeLines"):
 		node.RemakeLines()
+
+# Deferred calls run in the order they were queued, so this one runs after the
+# tree change queued just before it.
+func _note_tree_pending(node) -> void:
+	var key = node.get_instance_id()
+	_tree_pending[key] = true
+	call_deferred("_tree_settled", key)
+
+func _tree_settled(key : int) -> void:
+	_tree_pending.erase(key)
+
+func _tree_pending_error(nodes : Array) -> String:
+	if _tree_pending.empty():
+		return ""
+	for node in nodes:
+		if is_instance_valid(node) and _tree_pending.has(node.get_instance_id()):
+			return ("another request moved this element into or out of the map a moment "
+				+ "ago and that has not finished; nothing was changed. Try again.")
+	return ""
 
 func _prop_detach_error(node) -> String:
 	if not is_instance_valid(node) or not (node is Node2D): return ""
@@ -1361,6 +1646,7 @@ func _generate_dungeon(req : Dictionary) -> Dictionary:
 	# anything chosen before it is discarded. The sliders are unaffected — they
 	# survive and take effect — which is why only the texture pickers need this.
 	var mark := _assign_mark()
+	_clear_selection()
 	var gen_active := _enable_tool("Generator", gen)
 	var applied := {}
 	if req.has("wall"):
@@ -1376,8 +1662,9 @@ func _generate_dungeon(req : Dictionary) -> Dictionary:
 	return _ok({ "design": _current_wizard_design(), "before": before,
 		"after": after, "applied": applied,
 		"ids": created, "ids_since": mark, "ids_truncated": created.size() >= 200,
-		"note": "replaces the level's layout; run it on an empty map before " +
-			"placing anything by hand" })
+		"history_cleared": _forget_history(),
+		"note": "replaces the level's layout and clears undo history; run it " +
+			"on an empty map before placing anything by hand" })
 
 func _apply_picker(name : String, idx : int, gen) -> String:
 	var rows = _wizard_rows()
@@ -2061,6 +2348,13 @@ func _clone_splat2(level):
 		return null
 	return level.Terrain.CloneSplatImage2()
 
+# Can this level take a second splat image? RestoreSplat2 on a level whose
+# slots 4-7 are off crashed Dungeondraft on Windows (access violation, 3 of 3;
+# macOS survived it), so every call checks the level, not only the image.
+func _splat2_ok(terrain) -> bool:
+	return terrain != null and terrain.has_method("RestoreSplat2") \
+			and terrain.has_method("get_ExpandedSlots") and terrain.get_ExpandedSlots()
+
 func _restore_splat(img, img2, level_id : int):
 	if img == null:
 		return
@@ -2075,11 +2369,9 @@ func _restore_splat(img, img2, level_id : int):
 			% [str(img.get_size()), str(current.get_size())])
 		return
 
-	if img2 != null and level.Terrain.has_method("RestoreSplat2"):
+	if img2 != null and _splat2_ok(level.Terrain):
 		level.Terrain.RestoreSplat2(img, img2)
-	elif level.Terrain.has_method("RestoreSplat2") \
-			and level.Terrain.has_method("get_ExpandedSlots") \
-			and level.Terrain.get_ExpandedSlots() and img is Image:
+	elif _splat2_ok(level.Terrain) and img is Image:
 
 		level.Terrain.RestoreSplat2(img,
 			_blank_splat(img.get_width(), img.get_height(), Color(0, 0, 0, 0)))
@@ -2218,11 +2510,8 @@ func _snapshot(node) -> Dictionary:
 			"range": node.texture_scale, "shadows": node.shadow_enabled }
 	return s
 
-# Dispatch with a guard so a bad command can never take down the TCP loop.
-func _safe_dispatch(req : Dictionary) -> Dictionary:
-	var cmd = req.get("cmd", "")
-	_note_request(str(cmd))
-
+# Why an edit cannot run right now (paused, saving, exporting), or null.
+func _edit_refusal(cmd):
 	# The user paused the assistant from the panel. Reads, renders and status
 	# still answer, so an assistant can see why and say so; nothing that
 	# changes the map runs until the user unticks it. Undo/redo are edits too.
@@ -2246,6 +2535,16 @@ func _safe_dispatch(req : Dictionary) -> Dictionary:
 			% [_export_job["operation_id"], _export_job["chunks_rendered"],
 			_export_job["operation_id"],
 			(" It is " + _operation_view(_export_job)["recovery"]) if _export_job["overdue"] else ""])
+	return null
+
+# Dispatch with a guard so a bad command can never take down the TCP loop.
+func _safe_dispatch(req : Dictionary) -> Dictionary:
+	var cmd = req.get("cmd", "")
+	_note_request(str(cmd))
+
+	var busy = _edit_refusal(cmd)
+	if busy != null:
+		return busy
 
 	if cmd != "preview_assets":
 		var unusable_asset = _unincluded_pack_asset(req)
@@ -2265,11 +2564,14 @@ func _safe_dispatch(req : Dictionary) -> Dictionary:
 			"bridge_instance": _instance_id, "unofficial_patch": _patch_info(),
 			"soft_shadows": _soft_shadows_info(),
 			"animated_doors": _animated_doors_info(),
+			"theme_search": _theme_search_info(),
+			"better_terrain": _better_terrain_info(),
 			"bridge_version": _bridge_version })
 		"get_status": return _get_status()
 		"list_asset_categories": return _list_asset_categories()
 		"list_asset_packs": return _list_asset_packs()
 		"list_assets": return _list_assets(req)
+		"theme_terms": return _theme_terms(req)
 		"list_elements": return _list_elements(req)
 		"get_composition_snapshot": return _get_composition_snapshot()
 		"get_element": return _get_element(req)
@@ -2391,6 +2693,8 @@ func _get_status() -> Dictionary:
 	return _ok({
 		"map_open": true,
 		"paused": _paused,
+		# What the panel's update line says, "" when it shows none.
+		"panel_update_notice": _update_notice,
 
 		"map_file": _current_map_file(),
 
@@ -2429,6 +2733,8 @@ func _get_status() -> Dictionary:
 		"unofficial_patch": _patch_info(),
 		"soft_shadows": _soft_shadows_info(),
 		"animated_doors": _animated_doors_info(),
+		"theme_search": _theme_search_info(),
+		"better_terrain": _better_terrain_info(),
 		# A dialog is holding the editor's input: a popup from Dungeondraft or a
 		# mod (the Unofficial Patch shows several on its own). The bridge still
 		# answers, but the user may need to close it.
@@ -2504,6 +2810,10 @@ func _list_asset_packs() -> Dictionary:
 		"installed": installed,
 		"included_in_this_map": included,
 		"installed_but_not_in_this_map": unused,
+		# Dungeondraft's thumbnail cache, user://.thumbnails. A pack's first
+		# load in a profile builds its thumbnails, and that can crash the editor
+		# (measured 2026-11-29, macOS); the companion counts what is missing.
+		"thumbnails_dir": OS.get_user_data_dir().plus_file(".thumbnails"),
 		"note": ("a map can only use assets from the packs it INCLUDES. Packs " +
 			"listed in installed_but_not_in_this_map are mounted but invisible " +
 			"to list_assets on this map, and anything placed from one would not " +
@@ -2527,13 +2837,14 @@ func _read_pack_manifest(pack_id : String) -> Dictionary:
 		return out
 	var raw = f.get_as_text()
 	f.close()
-	var parsed = JSON.parse(raw)
-	if parsed.error != OK or typeof(parsed.result) != TYPE_DICTIONARY:
+	# A pack's own file, so the same depth guard as a peer's bytes.
+	var manifest = _parse_peer_json(raw)
+	if typeof(manifest) != TYPE_DICTIONARY:
 		return out
 	for key in ["name", "version", "author", "keywords",
 			"allow_3rd_party_mapping_software_to_read", "custom_color_overrides"]:
-		if parsed.result.has(key):
-			out[key] = parsed.result[key]
+		if manifest.has(key):
+			out[key] = manifest[key]
 	return out
 
 func _describe_asset_pack(pack) -> Dictionary:
@@ -2603,6 +2914,9 @@ func _unincluded_pack_asset(req : Dictionary) -> String:
 	var paths := []
 	for key in req.keys():
 		_collect_pack_paths(req[key], paths)
+	return _unincluded_pack_path(paths)
+
+func _unincluded_pack_path(paths : Array) -> String:
 	if paths.size() == 0:
 		return ""
 	var included = _included_pack_ids()
@@ -2776,9 +3090,6 @@ func _red_mask_from(stats : Dictionary) -> bool:
 	return (int(stats["coloured"]) > 0 and float(stats["red_share"]) >= RED_MASK_MIN_SHARE
 		and float(stats["mean_spread"]) >= RED_MASK_MIN_SPREAD)
 
-func _texture_is_greyscale(tex) -> bool:
-	return _greyscale_from(_texture_colour_stats(tex))
-
 func _texture_colour_stats(tex) -> Dictionary:
 	var key = str(tex.resource_path)
 	if key != "" and _pattern_greyscale_cache.has(key):
@@ -2917,6 +3228,8 @@ func _cave_mesh():
 	return brush.call("get_Mesh")
 
 func _paint_material(req : Dictionary) -> Dictionary:
+	var bad_material_layer = _bad_layer(req)
+	if bad_material_layer != null: return bad_material_layer
 	var level = Global.World.GetCurrentLevel()
 	if level == null: return _err("no map open")
 	if not level.has_method("GetOrMakeMaterialMesh"):
@@ -2929,8 +3242,10 @@ func _paint_material(req : Dictionary) -> Dictionary:
 	if pts.size() < 1:
 		return _err("'points' needs >= 1 [x,y] pair")
 	var size = int(req.get("size", 2))
-	if size < 1 or size > 20:
-		return _err("'size' must be between 1 and 20 (brush radius in cells)")
+	if size < 1 or size > MAX_MATERIAL_SIZE:
+		return _err(("'size' must be between 1 and %d (brush radius in cells): " +
+			"Dungeondraft's material mesh paints nothing past %d. Paint a wider " +
+			"patch as more points.") % [MAX_MATERIAL_SIZE, MAX_MATERIAL_SIZE])
 	var layer = int(req.get("layer", MATERIAL_DEFAULT_LAYER))
 	var smooth = bool(req.get("smooth", true))
 
@@ -3228,12 +3543,18 @@ func _place_prefab(req : Dictionary) -> Dictionary:
 	var setbtn = c["set"]
 	if req.has("set") and setbtn.has_method("select"):
 		var want = str(req["set"])
+		var found = false
 		for i in range(setbtn.get_item_count()):
 			if str(setbtn.get_item_text(i)) == want:
 				setbtn.select(i)
 				if setbtn.has_signal("item_selected"):
 					setbtn.emit_signal("item_selected", i)
+				found = true
 				break
+		# A mistyped set used to place from whichever set was current.
+		if not found:
+			_release_tool(tool, was_active)
+			return _err("no prefab set named '%s'; call list_prefabs to see the sets" % want)
 
 	var lst = c["list"]
 	var idx = -1
@@ -3245,6 +3566,16 @@ func _place_prefab(req : Dictionary) -> Dictionary:
 	if idx < 0:
 		_release_tool(tool, was_active)
 		return _err("no prefab named '" + name + "' in the selected set; call list_prefabs")
+
+	var prefab_set := ""
+	if setbtn.has_method("get_selected") and setbtn.get_selected() >= 0:
+		prefab_set = str(setbtn.get_item_text(setbtn.get_selected()))
+	var listed := []
+	_collect_pack_paths(_parse_peer_json(_prefab_file_text(prefab_set, name)), listed)
+	var refused = _unincluded_pack_path(listed)
+	if refused != "":
+		_release_tool(tool, was_active)
+		return _err("prefab '%s' was not placed: %s" % [name, refused])
 	if lst.has_method("select"): lst.select(idx)
 	if lst.has_signal("item_selected"): lst.emit_signal("item_selected", idx)
 
@@ -3253,6 +3584,18 @@ func _place_prefab(req : Dictionary) -> Dictionary:
 	_release_tool(tool, was_active)
 
 	var created := _assigned_since(mark)
+
+	var textures := []
+	for id in created:
+		var node = Global.World.GetNodeByID(int(id))
+		if node != null:
+			for kind in [4, 5, 8]:
+				textures.append(_texture_path(node, kind))
+	var outside = _unincluded_pack_path(textures)
+	if outside != "":
+		for id in created:
+			_discard_node(int(id))
+		return _err("prefab '%s' was not placed: %s" % [name, outside])
 	var wants_position = req.has("x") or req.has("y") or float(req.get("rotation", 0.0)) != 0.0
 	if _signals.has("OnAssignNode"):
 		var out = { "prefab": name, "objects_before": before, "objects_after": after,
@@ -3266,6 +3609,16 @@ func _place_prefab(req : Dictionary) -> Dictionary:
 		legacy["note"] = "position ignored: this build cannot identify what a prefab placed"
 	return _ok(legacy)
 
+func _prefab_file_text(prefab_set : String, prefab : String) -> String:
+	for root in ["user://prefabs", "res://prefabs"]:
+		var path = "%s/%s/%s.dungeondraft_prefab" % [root, prefab_set, prefab]
+		var f = File.new()
+		if f.file_exists(path) and f.open(path, File.READ) == OK:
+			var text = f.get_as_text() if f.get_len() <= MAX_LINE_BYTES else ""
+			f.close()
+			return text
+	return ""
+
 # Centre all supported prefab geometry, then translate/rotate as one rigid group.
 func _place_prefab_at(level, created, req : Dictionary) -> Dictionary:
 	var group = _movable_group(created)
@@ -3276,6 +3629,26 @@ func _place_prefab_at(level, created, req : Dictionary) -> Dictionary:
 	for entry in group["unsupported"]: skipped.append(entry["id"])
 	return { "moved": moved.size(), "skipped": skipped, "unsupported": group["unsupported"],
 		"centre": _vec(target), "authored_centre": _vec(centre) }
+
+# Remove an element a failed command made, as delete_element does, then free
+# it: the command returns an error, so no history op will ever own the node,
+# and a detached node nothing frees stays an orphan for the process.
+func _rollback_created(id : int) -> bool:
+	var node = Global.World.GetNodeByID(id)
+	if not _delete_element({ "id": id }).get("ok", false):
+		return false
+	if is_instance_valid(node):
+		node.call_deferred("queue_free")
+	return true
+
+# Remove a node a failed command made: out of the tree and freed, since no
+# history op will own it.
+func _discard_node(id : int) -> void:
+	var node = Global.World.GetNodeByID(id)
+	if node == null:
+		return
+	_detach_node(node, id)
+	node.call_deferred("queue_free")
 
 func _save_directory() -> String:
 	var cfg = _read_config()
@@ -3307,27 +3680,37 @@ func _normalise_dir(raw : String) -> String:
 	return out
 
 func _read_config() -> Dictionary:
-	var path = _config_path()
+	return _read_json_file(_config_path())
+
+func _write_config(cfg : Dictionary) -> bool:
+	return _write_json_file(_config_path(), cfg)
+
+# The bridge's own JSON files (config, panel settings). A file that does not
+# parse reads as {}.
+func _read_json_file(path : String) -> Dictionary:
 	var f = File.new()
-	if path == "" or not f.file_exists(path):
+	if path == "":
 		return {}
+	# Only a write interrupted between removing the old file and renaming the
+	# new one leaves the new one under its temporary name alone (Windows'
+	# rename removes the target first); it is complete, so read it.
+	if not f.file_exists(path) and f.file_exists(path + ".tmp"):
+		path += ".tmp"
 	if f.open(path, File.READ) != OK:
 		return {}
-	var text = f.get_as_text()
+	var parsed = JSON.parse(f.get_as_text())
 	f.close()
-	var parsed = JSON.parse(text)
 	if parsed.error != OK or typeof(parsed.result) != TYPE_DICTIONARY:
 		return {}
 	return parsed.result
 
-func _write_config(cfg : Dictionary) -> bool:
-	var path = _config_path()
+func _write_json_file(path : String, data : Dictionary) -> bool:
 	var f = File.new()
-	if path == "" or f.open(path, File.WRITE) != OK:
+	if path == "" or f.open(path + ".tmp", File.WRITE) != OK:
 		return false
-	f.store_line(JSON.print(cfg, "\t"))
+	f.store_line(JSON.print(data, "\t"))
 	f.close()
-	return true
+	return Directory.new().rename(path + ".tmp", path) == OK
 
 func _get_save_directory(req : Dictionary) -> Dictionary:
 	var cfg = _read_config()
@@ -3445,6 +3828,8 @@ func _current_map_file() -> String:
 		return ""
 	return text
 
+# Why a SaveMap call started nothing. The two cases need opposite advice: one is
+# worth a retry in a few seconds, the other cannot succeed at all this session.
 func _save_not_started_message() -> String:
 	if _save_stale_path != "":
 		return ("Dungeondraft did not start a save. The previous save (%s) " +
@@ -3463,13 +3848,21 @@ func _save_not_started_message() -> String:
 func _do_save(path : String, how : String) -> Dictionary:
 	if not Global.Editor.has_method("SaveMap"):
 		return _err("this build exposes no Editor.SaveMap")
+	var previous = _current_map_file()
 	Global.Editor.set_CurrentMapFile(path)
 
 	var begins_before = _save_begins
+	# Better Terrain Tool flushes its masks only from Dungeondraft's own Save
+	# button and menu; a bridge save straight after a change wrote old masks.
+	var better_terrain = _better_terrain_ready()
+	if better_terrain != null:
+		better_terrain._flush_persist()
 	Global.Editor.SaveMap(false, null)
 	if _signals.has("OnSaveBegin") and _signals.has("OnSaveEnd"):
 
 		if _save_begins == begins_before:
+			if previous != "" and previous != path:
+				Global.Editor.set_CurrentMapFile(previous)
 			return _err(_save_not_started_message())
 		return _ok({ "path": path, "via": how, "async": true, "started": true,
 			"in_flight": _saving(),
@@ -3488,9 +3881,20 @@ func _open_map(req : Dictionary) -> Dictionary:
 	if not Global.Editor.has_method("ForceOpenMap"):
 		return _err("this build exposes no Editor.ForceOpenMap")
 
+	if not path.to_lower().ends_with(".dungeondraft_map"):
+		return _err("open_map opens a .dungeondraft_map file; got " + path)
 	var f = File.new()
 	if not f.file_exists(path):
 		return _err("no such map file: " + path)
+	if _unsaved_edits > 0 and req.get("discard_unsaved", false) != true:
+		var others = 0
+		for session in _unsaved_sessions.keys():
+			if str(session) != _current_session:
+				others += 1
+		return _err(("the open map has %d edit(s) made through the bridge since it " +
+			"was last saved%s, and opening another map discards them. Call " +
+			"save_map first, or pass discard_unsaved=true to open anyway.")
+			% [_unsaved_edits, (", some by %d other session(s)" % others) if others > 0 else ""])
 	Global.Editor.ForceOpenMap(path)
 	return _ok({ "opening": path, "async": true,
 		"note": "loading replaces the current map; unsaved work is lost" })
@@ -3672,55 +4076,96 @@ func _set_cave_entrance(req : Dictionary) -> Dictionary:
 		"radius_cells": rad, "bitmap_size": [int(size.x), int(size.y)] })
 
 func _dig_cave(req : Dictionary) -> Dictionary:
-	var bad_cave_color = _bad_color(req, ["ground_color", "wall_color"])
-	if bad_cave_color != null: return bad_cave_color
 	var level = Global.World.GetCurrentLevel()
 	if level == null: return _err("no map open")
+	# Everything is checked before the brush is borrowed or the cave changes.
+	var radius = req.get("radius", 256.0)
+	if not (typeof(radius) in [TYPE_INT, TYPE_REAL]) or is_nan(float(radius)) \
+			or float(radius) <= 0 or float(radius) > 2048:
+		return _err("radius must be greater than 0 and at most 2048 woxels")
+	var tex = null
+	if str(req.get("texture", "")) != "":
+		tex = _asset_tex("Caves", req["texture"])
+		if tex == null:
+			return _err(("'%s' is not a Caves asset; take one from " +
+				"list_assets(category='Caves'). Nothing was dug.") % str(req["texture"]))
+	var raw_points = req.get("points", null)
+	if raw_points != null:
+		if typeof(raw_points) != TYPE_ARRAY or raw_points.empty():
+			return _err("provide 'points':[[x,y]...] or x/y")
+		if raw_points.size() > MAX_STROKE_POINTS:
+			return _err("'points' is capped at %d per stroke; split a longer tunnel" % MAX_STROKE_POINTS)
+		if _points(raw_points).size() != raw_points.size():
+			return _err("every entry of 'points' must be an [x, y] pair")
+
 	var cave = _cave_mesh()
 	if cave == null: return _err("cave brush/mesh unavailable")
+	var out = _dig_cave_with(req, cave, tex, raw_points, float(radius))
+	# _cave_mesh enabled the brush to reach the mesh; release it on every path.
+	_release_tool_named("CaveBrush")
+	return out
+
+func _dig_cave_with(req : Dictionary, cave, tex, raw_points, radius : float) -> Dictionary:
+	var bad_cave_color = _bad_color(req, ["ground_color", "wall_color"])
+	if bad_cave_color != null: return bad_cave_color
 	if not cave.has_method("get_Bitmap") or not cave.has_method("SetBitmap"):
 		return _err("cave mesh missing BitMap API")
-
-	# Optional cave tints / floor texture (apply before the mesh rebuild).
-	if req.has("ground_color") and str(req.get("ground_color", "")) != "":
-		var gc = _color(req["ground_color"], Color(0.5, 0.5, 0.45))
-		if cave.has_method("SetGroundColor"): cave.call("SetGroundColor", gc)
-	if req.has("wall_color") and str(req.get("wall_color", "")) != "":
-		var wc = _color(req["wall_color"], Color(0.5, 0.5, 0.45))
-		if cave.has_method("SetWallColor"): cave.call("SetWallColor", wc)
-	if req.has("texture") and str(req.get("texture", "")) != "":
-		var tex = _asset_tex("Caves", req["texture"])
-		if tex != null and cave.has_method("SetFloorTexture"):
-			cave.call("SetFloorTexture", tex)
+	var bm = cave.call("get_Bitmap")
+	if bm == null:
+		return _err("cave bitmap is null")
+	var size = bm.call("get_size")
+	var cs = cave.call("get_CellSize")
+	if cs <= 0:
+		return _err("invalid cave cell size")
+	var rad_cells = max(int(round(radius / cs)), 1)
 
 	# Path -> cell-space points.
 	var pts := []
-	if req.has("points"):
-		for p in req["points"]:
+	if raw_points != null:
+		for p in raw_points:
 			pts.append(_cave_cell(cave, Vector2(float(p[0]), float(p[1]))))
 	else:
 		pts.append(_cave_cell(cave, _xy(req, Global.World.WoxelDimensions * 0.5)))
-	if pts.empty(): return _err("provide 'points':[[x,y]...] or x/y")
+
+	# A dab per point plus each segment's capsule. Stamping a full disc at
+	# every cell step was (2r+1)^2 x length, unbounded in r.
+	var spans := []
+	var work := 0
+	for cell in pts:
+		spans.append(_capsule_rows(cell, cell, rad_cells, 0.0, size))
+	for i in range(pts.size() - 1):
+		spans.append(_capsule_rows(pts[i], pts[i + 1], rad_cells, 0.0, size))
+	for rows in spans:
+		for row in rows:
+			work += row[2] - row[1] + 1
+	if work > STROKE_WORK_BUDGET:
+		return _err(("this stroke would test %d cave cells, over the %d one call " +
+			"may spend on the editor thread. Use a smaller radius or fewer, " +
+			"shorter segments, or split it into several dig_cave calls. Nothing " +
+			"was dug.") % [work, STROKE_WORK_BUDGET])
+
+	# Optional cave tints / floor texture (apply before the mesh rebuild).
+	if str(req.get("ground_color", "")) != "" and cave.has_method("SetGroundColor"):
+		cave.call("SetGroundColor", _color(req["ground_color"], Color(0.5, 0.5, 0.45)))
+	if str(req.get("wall_color", "")) != "" and cave.has_method("SetWallColor"):
+		cave.call("SetWallColor", _color(req["wall_color"], Color(0.5, 0.5, 0.45)))
+	if tex != null and cave.has_method("SetFloorTexture"):
+		cave.call("SetFloorTexture", tex)
 
 	var value = bool(req.get("value", req.get("dig", true)))
-	var cs = cave.call("get_CellSize")
-	var rad_cells = max(int(round(float(req.get("radius", 256.0)) / cs)), 1)
-
-	var bm = cave.call("get_Bitmap")
-	if bm == null:
-		# _cave_mesh had to Enable the brush to hand back a mesh; do not leave
-		# it active on the way out of an error path.
-		_release_tool_named("CaveBrush")
-		return _err("cave bitmap is null")
-	var size = bm.call("get_size")
-	var bw = int(size.x)
-	var bh = int(size.y)
-	# Rasterize the stroke: dab each point, then thicken the segments between them.
 	var n := 0
-	for cell in pts:
-		n += _cave_stamp(bm, cell, rad_cells, value, bw, bh)
-	for i in range(pts.size() - 1):
-		_cave_stroke_segment(bm, pts[i], pts[i + 1], rad_cells, value, bw, bh)
+	var np = pts.size()
+	for i in range(spans.size()):
+		# The first np spans are the dabs at each point, then the segments.
+		var a = pts[i] if i < np else pts[i - np]
+		var b = a if i < np else pts[i - np + 1]
+		for row in spans[i]:
+			for ix in range(row[1], row[2] + 1):
+				var cell = Vector2(ix, row[0])
+				if _dist_point_segment(cell, a, b) <= rad_cells:
+					bm.call("set_bit", cell, value)
+					if i < np:
+						n += 1
 
 	cave.call("SetBitmap", bm)
 	if cave.has_method("FinalizeMeshAndBorders"):
@@ -3728,30 +4173,8 @@ func _dig_cave(req : Dictionary) -> Dictionary:
 	cave.call("UpdateMesh")
 	return _ok({
 		"dug": value, "cells_painted": n, "radius_cells": rad_cells,
-		"points": pts.size(), "bitmap_size": [bw, bh],
+		"points": pts.size(), "bitmap_size": [int(size.x), int(size.y)],
 	})
-
-# Stamp a filled circle of cells into the BitMap. Returns the count set.
-func _cave_stamp(bm, c : Vector2, rad : int, value : bool, bw : int, bh : int) -> int:
-	var n := 0
-	var x0 = max(int(c.x) - rad, 0)
-	var y0 = max(int(c.y) - rad, 0)
-	var x1 = min(int(c.x) + rad, bw - 1)
-	var y1 = min(int(c.y) + rad, bh - 1)
-	for iy in range(y0, y1 + 1):
-		for ix in range(x0, x1 + 1):
-			if Vector2(ix, iy).distance_to(c) <= rad:
-				bm.call("set_bit", Vector2(ix, iy), value)
-				n += 1
-	return n
-
-# Stamp a thick line of cells between two cell-space points (no gaps between dabs).
-func _cave_stroke_segment(bm, a : Vector2, b : Vector2, rad : int, value : bool, bw : int, bh : int) -> void:
-	var steps = int(ceil(a.distance_to(b)))
-	if steps <= 0:
-		return
-	for s in range(steps + 1):
-		_cave_stamp(bm, a.linear_interpolate(b, float(s) / steps), rad, value, bw, bh)
 
 func _clear_caves(req : Dictionary) -> Dictionary:
 	var level = Global.World.GetCurrentLevel()
@@ -3999,11 +4422,16 @@ func _delete_level(req : Dictionary) -> Dictionary:
 	if lv == null:
 		return _err("no level with id %d" % id)
 	var label = str(lv.Label)
+	# A selection must not outlive the nodes it holds; see _detach_node.
+	_clear_selection()
 	Global.World.DeleteLevel(lv)
 	_rearm_active_tool()
+	# History may point into the freed level; undoing into it registered ids
+	# for elements on no level.
 	return _ok({ "deleted_id": id, "label": label,
 		"level_count": Global.World.levels.size(),
-		"note": "not undoable through this bridge" })
+		"history_cleared": _forget_history(),
+		"note": "not undoable through this bridge; undo history was cleared" })
 
 const IMPORT_STAGING_KEEP := 100
 const PNG_MAX_BYTES := 33554432
@@ -4161,7 +4589,7 @@ func _place_object(req : Dictionary) -> Dictionary:
 	light_req["y"] = pos[1]
 	var lit = _add_light(light_req)
 	if not lit.get("ok", false):
-		var removed = _delete_element({ "id": int(res["result"]["id"]) }).get("ok", false)
+		var removed = _rollback_created(int(res["result"]["id"]))
 		return _err(("the light could not be made (%s); the object %s") % [str(lit.get("error")),
 			"was removed again" if removed else ("(id %d) is still on the map" % int(res["result"]["id"]))])
 	res["result"]["light_id"] = lit["result"]["id"]
@@ -4207,6 +4635,7 @@ func _place_one_object(req : Dictionary) -> Dictionary:
 	var out = { "id": _id(prop), "position": _vec(prop.position) }
 
 	out["layer"] = prop.z_index
+	out["sorting"] = int(req.get("sorting", 0))
 	if req.has("block_light"):
 		# Same implementation as modify_object: placing with block_light FALSE
 		# used to call UpdateOccluders anyway, which rebuilt the occluders and
@@ -4228,13 +4657,6 @@ func _place_one_object(req : Dictionary) -> Dictionary:
 			out["note"] = ("%d%% of this asset is a colour mask, which shows red " +
 				"untinted. Look before replacing it: colour is baked at placement.") \
 				% int(round(mask * 100.0))
-	if req.has("modulate") and str(req.get("modulate", "")) != "":
-		# Reject rather than fall back: an unusable hex would apply the identity
-		# colour and still report modulate_applied.
-		if not _modulate_requested(req):
-			return _err("'modulate' must be a hex colour like '#3366ff', got: " + str(req["modulate"]))
-		if _set_node_modulate(prop, _color(req["modulate"], Color(1, 1, 1))):
-			out["modulate_applied"] = true
 	return _ok(out)
 
 func _place_objects(req : Dictionary) -> Dictionary:
@@ -4277,7 +4699,7 @@ func _place_objects(req : Dictionary) -> Dictionary:
 			var stuck := []
 			for made in placed:
 				for made_id in [made["id"], made.get("light_id", null)]:
-					if made_id != null and not _delete_element({ "id": int(made_id) }).get("ok", false):
+					if made_id != null and not _rollback_created(int(made_id)):
 						stuck.append(int(made_id))
 			if stuck.empty():
 				return _err(("objects[%d] failed after %d placement(s), all of which were " +
@@ -4374,13 +4796,6 @@ func _place_object_tinted(req : Dictionary, level, tex) -> Dictionary:
 		_release_tool(otool, was_active)
 		return _err("this asset's Preview exposes no SetCustomColor")
 
-	# Reject a bad modulate BEFORE placing. Colour is baked at placement and
-	# cannot be undone, so refusing after the object exists would leave a
-	# permanently mis-coloured prop behind with an error return.
-	if req.has("modulate") and str(req.get("modulate", "")) != "" and not _modulate_requested(req):
-		_release_tool(otool, was_active)
-		return _err("'modulate' must be a hex colour like '#3366ff', got: " + str(req["modulate"]))
-
 	# Set the whole transform on the Preview: Confirm commits a copy of it, so
 	# this is what carries scale and rotation onto the placed object.
 	var scl = float(req.get("scale", 1.0))
@@ -4422,15 +4837,20 @@ func _place_object_tinted(req : Dictionary, level, tex) -> Dictionary:
 	placed.rotation = deg2rad(float(req.get("rotation", 0.0)))
 
 	placed.z_index = int(req.get("layer", DEFAULT_OBJECT_LAYER))
+	# ObjectTool always places "over"; the direct path passes sorting to
+	# CreateObject. Move an "under" object as import_image does.
+	var under = int(req.get("sorting", 0)) == 1
+	if under:
+		level.Objects.RemoveFromSearchTable(placed)
+		level.Objects.move_child(placed, 0)
+		level.Objects.AddToSearchTable(placed, true)
 
 	var out = { "id": _id(placed), "position": _vec(placed.position), "placed_via": "ObjectTool" }
 	out["layer"] = placed.z_index
+	out["sorting"] = 1 if under else 0
 	if req.has("block_light"):
 		_apply_block_light(placed, bool(req["block_light"]))
 		out["block_light"] = bool(placed.get("BlockLight"))
-	if req.has("modulate") and str(req.get("modulate", "")) != "":
-		if _set_node_modulate(placed, _color(req["modulate"], Color(1, 1, 1))):
-			out["modulate_applied"] = true
 	_release_tool(otool, was_active)
 	return _ok(out)
 
@@ -4442,6 +4862,10 @@ func _draw_wall(req : Dictionary) -> Dictionary:
 	var pts = _points(req.get("points", []))
 	if pts.size() < 2: return _err("'points' needs >= 2 [x,y] pairs")
 	var tex = _asset_tex("Walls", req.get("asset", ""))
+	# An unlisted asset used to draw the default wall and report success.
+	if tex == null and str(req.get("asset", "")) != "":
+		return _err(("'%s' is not a Walls asset; take one from " +
+			"list_assets(category='Walls'). No wall was drawn.") % str(req["asset"]))
 	var wall = level.Walls.AddWall(
 		pts, tex, _wall_color(req, tex),
 		bool(req.get("loop", false)), bool(req.get("shadow", true)),
@@ -4463,6 +4887,8 @@ func _wall_color(req : Dictionary, tex) -> Color:
 func _draw_path(req : Dictionary) -> Dictionary:
 	var bad_draw_path = _bad_sorting(req)
 	if bad_draw_path != null: return bad_draw_path
+	var bad_path_layer = _bad_layer(req)
+	if bad_path_layer != null: return bad_path_layer
 	var level = Global.World.GetCurrentLevel()
 	if level == null: return _err("no map open")
 	var pts = _points(req.get("points", []))
@@ -4490,6 +4916,8 @@ func _add_light(req : Dictionary) -> Dictionary:
 	if bad_light_color != null: return bad_light_color
 	var level = Global.World.GetCurrentLevel()
 	if level == null: return _err("no map open")
+	var bad_spec = _bad_light_spec(req)
+	if bad_spec != "": return _err(bad_spec + ". No light was added.")
 	var light = _new_light(level)
 	light.position = _xy(req, Global.World.WoxelDimensions * 0.5)
 	light.color = _color(req.get("color", ""), Color(1, 0.9, 0.7))
@@ -4520,7 +4948,7 @@ func _add_lights(entries) -> Dictionary:
 		if not res.get("ok", false):
 			var stuck := []
 			for made_id in made:
-				if not _delete_element({ "id": int(made_id) }).get("ok", false):
+				if not _rollback_created(int(made_id)):
 					stuck.append(int(made_id))
 			return _err("a light failed after %d were added; %s. Cause: %s" % [made.size(),
 				"all were removed" if stuck.empty() else ("ids %s are still on the map" % str(stuck)),
@@ -4680,6 +5108,8 @@ func _place_pattern(req : Dictionary) -> Dictionary:
 	if req.has("rect"):
 		if typeof(req["rect"]) != TYPE_ARRAY or req["rect"].size() < 4:
 			return _err("'rect' must be [x, y, w, h]")
+		if float(req["rect"][2]) <= 0 or float(req["rect"][3]) <= 0:
+			return _err("'rect' width and height must be positive")
 	elif req.has("points"):
 		if _points(req["points"]).size() < 3:
 			return _err("'points' needs >= 3 [x,y] pairs for a polygon")
@@ -4721,18 +5151,11 @@ func _place_pattern(req : Dictionary) -> Dictionary:
 	var kind : String
 	if req.has("rect"):
 		var r = req["rect"]
-		if typeof(r) != TYPE_ARRAY or r.size() < 4:
-			return _err("'rect' must be [x, y, w, h]")
 		shapes.DrawRect(Rect2(float(r[0]), float(r[1]), float(r[2]), float(r[3])), false)
 		kind = "rect"
-	elif req.has("points"):
-		var pts = _points(req["points"])
-		if pts.size() < 3:
-			return _err("'points' needs >= 3 [x,y] pairs for a polygon")
-		shapes.DrawPolygon(pts, false)
-		kind = "polygon"
 	else:
-		return _err("provide 'rect':[x,y,w,h] or 'points':[[x,y]...]")
+		shapes.DrawPolygon(_points(req["points"]), false)
+		kind = "polygon"
 
 	var all = shapes.GetShapes()
 	var result := { "shape": kind, "category": category, "shape_count": all.size() }
@@ -4758,6 +5181,11 @@ func _place_pattern(req : Dictionary) -> Dictionary:
 		result["id"] = _id(shape)
 		result["z_index"] = _pattern_draw_layer(shape)
 	var restored = _set_tool_layer({ "tool": "PatternShapeTool", "layer": prior_layer["result"]["layer"] })
+	# A draw that added no shape used to answer ok with no id, and build_room
+	# then reported floor_id: null as success.
+	if not result.has("id"):
+		return _err("the pattern draw created no new shape (a degenerate " +
+			"outline?); nothing was placed")
 	if not restored.get("ok", false) or not restored.get("result", {}).get("applied", false):
 		result["warning"] = "Pattern created, but the previous tool layer could not be restored"
 	return _ok(result)
@@ -4846,7 +5274,7 @@ func _scatter_objects(req : Dictionary) -> Dictionary:
 
 			var stuck := []
 			for made in placed:
-				if not _delete_element({ "id": int(made) }).get("ok", false):
+				if not _rollback_created(int(made)):
 					stuck.append(int(made))
 			if stuck.empty():
 				return _err(("scatter failed after %d placement(s), all of which were " +
@@ -4971,7 +5399,7 @@ func _object_reach(asset : String) -> float:
 func _room_rollback(wall_ids : Array, floor_error) -> Dictionary:
 	var left := []
 	for wall_id in wall_ids:
-		if wall_id == null or not _delete_element({ "id": int(wall_id) }).get("ok", false):
+		if wall_id == null or not _rollback_created(int(wall_id)):
 			left.append(str(wall_id))
 	if left.empty():
 		return _err(("the room could not be completed (%s), so it was not " +
@@ -5010,7 +5438,11 @@ func _build_room(req : Dictionary) -> Dictionary:
 				"'%s', so NOTHING was created. Choose one from " +
 				"list_assets(category='%s').")
 				% [str(req.get("floor_asset", "")), planned_cat, planned_cat])
-	elif planned_floor == "terrain" and str(req.get("floor_asset", "")) != "":
+	if str(req.get("wall_asset", "")) != "" and _asset_tex("Walls", req["wall_asset"]) == null:
+		return _err(("cannot build this room: wall asset '%s' is not a Walls asset; " +
+			"take one from list_assets(category='Walls'). Nothing was built.")
+			% str(req["wall_asset"]))
+	if planned_floor == "terrain" and str(req.get("floor_asset", "")) != "":
 		if _asset_tex("Terrain", req.get("floor_asset", "")) == null:
 			return _err(("cannot build this room: floor asset '%s' is not a Terrain " +
 				"asset, so NOTHING was created. Choose one from " +
@@ -5094,6 +5526,10 @@ func _add_text(req : Dictionary) -> Dictionary:
 	# still counts in get_status — junk the caller cannot see to clean up.
 	if str(req.get("text", "")).strip_edges() == "":
 		return _err("'text' must not be empty — an empty label is invisible on the map")
+	# The font is rebuilt at this size on the editor thread, so bound it.
+	if req.has("size") and (not (typeof(req["size"]) in [TYPE_INT, TYPE_REAL]) \
+			or int(req["size"]) < 1 or int(req["size"]) > MAX_TEXT_SIZE):
+		return _err("'size' must be a font size from 1 to %d; got %s" % [MAX_TEXT_SIZE, str(req["size"])])
 	var text = level.Texts.CreateText()
 	_mark_saveable(text)
 	# A Text extends LineEdit (a Control): place it via rect_position, not the
@@ -5190,7 +5626,9 @@ func _rebuild_splat(level) -> Dictionary:
 	# reports for an untouched map.
 	var img = _blank_splat(px_w, px_h, Color(1, 0, 0, 0))
 	# Slots 4-7 live in a second image and start with nothing claimed at all.
-	if level.Terrain.has_method("RestoreSplat2"):
+	# Only an expanded level has one: RestoreSplat2 on a four-slot level
+	# crashed Dungeondraft on Windows (access violation, 3 of 3).
+	if _splat2_ok(level.Terrain):
 		level.Terrain.RestoreSplat2(img, _blank_splat(px_w, px_h, Color(0, 0, 0, 0)))
 	else:
 		level.Terrain.RestoreSplat(img)
@@ -5213,8 +5651,9 @@ func _repair_terrain(req : Dictionary) -> Dictionary:
 	var result = _rebuild_splat(level)
 	if result.get("ok") == false:
 		return result
-	result["repaired"] = true
-	result["note"] = ("terrain was blanked, not recovered: the painted data was " +
+	# On the reply, not on _ok's envelope, where the caller never saw them.
+	result["result"]["repaired"] = true
+	result["result"]["note"] = ("terrain was blanked, not recovered: the painted data was " +
 		"already gone. Repaint it.")
 	return result
 
@@ -5246,6 +5685,11 @@ func _fill_terrain(req : Dictionary) -> Dictionary:
 		if tex == null: return _err("could not load terrain asset: " + str(req["asset"]))
 		_expand_for_slot(level, slot)
 		level.Terrain.SetTexture(tex, slot)
+	else:
+		# Fill on an unexpanded level reaches a missing image, and on an
+		# expanded one it floods the map with an unbound slot.
+		var unbound_fill = _slot_unbound(level, slot)
+		if unbound_fill != null: return unbound_fill
 	level.Terrain.Fill(slot)
 	level.Terrain.UpdateSplat()
 	return _ok({ "filled_slot": slot })
@@ -5258,11 +5702,6 @@ func _paint_terrain(req : Dictionary) -> Dictionary:
 	var slot = int(req.get("slot", 0))
 	var radius = float(req.get("radius", 64.0))
 	var rate = clamp(float(req.get("rate", 1.0)), 0.0, 1.0)
-	if req.has("asset"):
-		var tex = _asset_tex("Terrain", req["asset"])
-		if tex == null: return _err("could not load terrain asset: " + str(req["asset"]))
-		_expand_for_slot(level, slot)
-		level.Terrain.SetTexture(tex, slot)
 	var world = _xy(req, Global.World.WoxelDimensions * 0.5)
 	# Convert the brush center and radius into texture space (radius scales by
 	# the woxel->texture ratio along x).
@@ -5270,10 +5709,8 @@ func _paint_terrain(req : Dictionary) -> Dictionary:
 	var tscale = float(level.Terrain.width) / max(Global.World.WoxelDimensions.x, 1.0)
 	var trad = max(radius * tscale, 0.5)
 
-	var sp = _open_splat(level, slot)
-	if sp == null: return _err("could not read splat image for slot " + str(slot))
-	var unbound = _slot_unbound(level, slot)
-	if unbound != null: return unbound
+	var sp = _paint_target(req, level, slot)
+	if not sp.has("img"): return sp
 	var img = sp.img
 	var iw = img.get_width()
 	var ih = img.get_height()
@@ -5313,63 +5750,87 @@ func _paint_path(req : Dictionary) -> Dictionary:
 	var pts = req["points"]
 	if typeof(pts) != TYPE_ARRAY or pts.size() < 2:
 		return _err("'points' needs >= 2 [x,y] pairs for a path")
-	if req.has("asset"):
-		var tex = _asset_tex("Terrain", req["asset"])
-		if tex == null: return _err("could not load terrain asset: " + str(req["asset"]))
-		_expand_for_slot(level, slot)
-		level.Terrain.SetTexture(tex, slot)
+	if pts.size() > MAX_STROKE_POINTS:
+		return _err("'points' is capped at %d per stroke; split a longer path" % MAX_STROKE_POINTS)
+	if _points(pts).size() != pts.size():
+		return _err("every entry of 'points' must be an [x, y] pair")
 
 	# Map the polyline into texture space; radius scales by the woxel->texture
 	# ratio (same conversion paint_terrain uses for a single dab).
 	var tscale = float(level.Terrain.width) / max(Global.World.WoxelDimensions.x, 1.0)
 	var trad = max(radius * tscale, 0.5)
 	var tpts := []
-	var mn = Vector2(INF, INF)
-	var mx = Vector2(-INF, -INF)
 	for p in pts:
-		var tp = level.Terrain.WorldToTexture(Vector2(float(p[0]), float(p[1])))
-		tpts.append(tp)
-		mn.x = min(mn.x, tp.x); mn.y = min(mn.y, tp.y)
-		mx.x = max(mx.x, tp.x); mx.y = max(mx.y, tp.y)
+		tpts.append(level.Terrain.WorldToTexture(Vector2(float(p[0]), float(p[1]))))
 
-	var sp = _open_splat(level, slot)
-	if sp == null: return _err("could not read splat image for slot " + str(slot))
-	var unbound = _slot_unbound(level, slot)
-	if unbound != null: return unbound
-	var img = sp.img
-	var iw = img.get_width()
-	var ih = img.get_height()
-	# Bounding box of the whole stroke, padded by the brush radius.
-	var x0 = max(int(floor(mn.x - trad)), 0)
-	var y0 = max(int(floor(mn.y - trad)), 0)
-	var x1 = min(int(ceil(mx.x + trad)), iw - 1)
-	var y1 = min(int(ceil(mx.y + trad)), ih - 1)
+	var tsize = (Global.World.WoxelDimensions * tscale).round()
+	var spans := []
+	var work := 0
+	for i in range(tpts.size() - 1):
+		var rows = _capsule_rows(tpts[i], tpts[i + 1], trad, 0.5, tsize)
+		spans.append(rows)
+		for row in rows:
+			work += row[2] - row[1] + 1
+	if work > STROKE_WORK_BUDGET:
+		return _err(("this stroke would test %d pixels, over the %d one call may " +
+			"spend on the editor thread. Use fewer or shorter segments, a smaller " +
+			"radius, or split it into several paint_path calls. Nothing was painted.")
+			% [work, STROKE_WORK_BUDGET])
+
+	var sp = _paint_target(req, level, slot)
+	if not sp.has("img"): return sp
+	var iw = sp.img.get_width()
+	var ih = sp.img.get_height()
+	# Nearest distance per pixel over every segment that reaches it; the
+	# falloff decreases with distance, so this paints what the old scan did.
+	var nearest := {}
+	for i in range(spans.size()):
+		for row in spans[i]:
+			var iy = row[0]
+			if iy >= ih: continue
+			for ix in range(row[1], min(row[2], iw - 1) + 1):
+				var d = _dist_point_segment(Vector2(ix + 0.5, iy + 0.5), tpts[i], tpts[i + 1])
+				if d > trad:
+					continue
+				var key = iy * iw + ix
+				if not nearest.has(key) or d < nearest[key]:
+					nearest[key] = d
 	var painted := 0
 	_splat_lock(sp)
-	for iy in range(y0, y1 + 1):
-		for ix in range(x0, x1 + 1):
-			var pix = Vector2(ix + 0.5, iy + 0.5)
-			# Distance to the closest segment of the polyline.
-			var d = INF
-			for i in range(tpts.size() - 1):
-				var sd = _dist_point_segment(pix, tpts[i], tpts[i + 1])
-				if sd < d:
-					d = sd
-				if d <= 0.0:
-					break
-			if d > trad:
-				continue
-			# Same smoothstep falloff as paint_terrain, applied once per pixel.
-			var falloff = clamp(1.0 - (d / trad), 0.0, 1.0)
-			falloff = falloff * falloff * (3.0 - 2.0 * falloff)
-			var w = rate * falloff
-			if w <= 0.0:
-				continue
-			_splat_paint(sp, ix, iy, w)
-			painted += 1
+	for key in nearest.keys():
+		# Same smoothstep falloff as paint_terrain, applied once per pixel.
+		var falloff = clamp(1.0 - (nearest[key] / trad), 0.0, 1.0)
+		falloff = falloff * falloff * (3.0 - 2.0 * falloff)
+		var w = rate * falloff
+		if w <= 0.0:
+			continue
+		_splat_paint(sp, int(key) % iw, int(key) / iw, w)
+		painted += 1
 	_splat_unlock(sp)
 	_close_splat(level, sp)
 	return _ok({ "painted_slot": slot, "segments": tpts.size() - 1, "pixels": painted })
+
+func _capsule_rows(a : Vector2, b : Vector2, r : float, off : float, size : Vector2) -> Array:
+	var rows := []
+	var dy = b.y - a.y
+	var first = max(int(floor(min(a.y, b.y) - r - off)), 0)
+	var last = min(int(ceil(max(a.y, b.y) + r - off)), int(size.y) - 1)
+	for iy in range(first, last + 1):
+		var y = iy + off
+		var t0 = 0.0
+		var t1 = 1.0
+		if abs(dy) > 0.000001:
+			t0 = clamp((y - r - a.y) / dy, 0.0, 1.0)
+			t1 = clamp((y + r - a.y) / dy, 0.0, 1.0)
+		elif abs(a.y - y) > r:
+			continue
+		var xa = a.x + (b.x - a.x) * t0
+		var xb = a.x + (b.x - a.x) * t1
+		var x0 = max(int(ceil(min(xa, xb) - r - off)), 0)
+		var x1 = min(int(floor(max(xa, xb) + r - off)), int(size.x) - 1)
+		if x0 <= x1:
+			rows.append([iy, x0, x1])
+	return rows
 
 # Shortest distance from point p to segment a-b (all in texture space).
 func _dist_point_segment(p : Vector2, a : Vector2, b : Vector2) -> float:
@@ -5387,11 +5848,6 @@ func _fill_region(req : Dictionary) -> Dictionary:
 	if level == null: return _err("no map open")
 	var slot = int(req.get("slot", 0))
 	var rate = float(req.get("rate", 1.0))
-	if req.has("asset"):
-		var tex = _asset_tex("Terrain", req["asset"])
-		if tex == null: return _err("could not load terrain asset: " + str(req["asset"]))
-		_expand_for_slot(level, slot)
-		level.Terrain.SetTexture(tex, slot)
 
 	# Gather the shape's world-space polygon (rect -> 4 corners).
 	var poly := []
@@ -5402,8 +5858,16 @@ func _fill_region(req : Dictionary) -> Dictionary:
 		var x = float(r[0]); var y = float(r[1]); var w = float(r[2]); var h = float(r[3])
 		poly = [Vector2(x, y), Vector2(x + w, y), Vector2(x + w, y + h), Vector2(x, y + h)]
 	elif req.has("points"):
-		for p in req["points"]:
-			poly.append(Vector2(float(p[0]), float(p[1])))
+		var raw = req["points"]
+		if typeof(raw) != TYPE_ARRAY:
+			return _err("'points' must be a list of [x, y] pairs")
+		if raw.size() > MAX_FILL_POINTS:
+			return _err(("'points' is capped at %d per polygon; split the region into " +
+				"several fill_region calls whose polygons share edges (a shared edge " +
+				"paints each pixel once). Nothing was painted.") % MAX_FILL_POINTS)
+		poly = Array(_points(raw))
+		if poly.size() != raw.size():
+			return _err("every entry of 'points' must be an [x, y] pair")
 		if poly.size() < 3:
 			return _err("'points' needs >= 3 [x,y] pairs for a polygon")
 	else:
@@ -5428,10 +5892,8 @@ func _fill_region(req : Dictionary) -> Dictionary:
 	for tp in tpoly:
 		local.append(tp - origin)
 	rate = clamp(rate, 0.0, 1.0)
-	var sp = _open_splat(level, slot)
-	if sp == null: return _err("could not read splat image for slot " + str(slot))
-	var unbound = _slot_unbound(level, slot)
-	if unbound != null: return unbound
+	var sp = _paint_target(req, level, slot)
+	if not sp.has("img"): return sp
 	var img = sp.img
 	var iw = img.get_width()
 	var ih = img.get_height()
@@ -5443,13 +5905,28 @@ func _fill_region(req : Dictionary) -> Dictionary:
 	var y_to = int(min(ih, oy + bh))
 	var x_from = int(max(0, ox))
 	var x_to = int(min(iw, ox + bw))
+
+	var n = local.size()
 	_splat_lock(sp)
 	for iy in range(y_from, y_to):
-		for ix in range(x_from, x_to):
-			if not _point_in_poly(Vector2(ix - ox + 0.5, iy - oy + 0.5), local):
-				continue
-			_splat_paint(sp, ix, iy, rate)
-			painted += 1
+		var py = iy - oy + 0.5
+		var xs := []
+		var j = n - 1
+		for i in range(n):
+			var a = local[i]
+			var b = local[j]
+			if (a.y > py) != (b.y > py):
+				xs.append((b.x - a.x) * (py - a.y) / (b.y - a.y) + a.x)
+			j = i
+		xs.sort()
+		var k = 0
+		while k + 1 < xs.size():
+			var x0 = int(max(x_from, ceil(xs[k] + ox - 0.5)))
+			var x1 = int(min(x_to, ceil(xs[k + 1] + ox - 0.5)))
+			for ix in range(x0, x1):
+				_splat_paint(sp, ix, iy, rate)
+				painted += 1
+			k += 2
 	_splat_unlock(sp)
 	_close_splat(level, sp)
 
@@ -5458,6 +5935,20 @@ func _fill_region(req : Dictionary) -> Dictionary:
 		"texture_bbox": [_vec(origin), [origin.x + bw, origin.y + bh]],
 		"pixels": painted,
 	})
+
+func _paint_target(req : Dictionary, level, slot : int) -> Dictionary:
+	var tex = null
+	if req.has("asset"):
+		tex = _asset_tex("Terrain", req["asset"])
+		if tex == null: return _err("could not load terrain asset: " + str(req["asset"]))
+	else:
+		var unbound = _slot_unbound(level, slot)
+		if unbound != null: return unbound
+	var sp = _open_splat(level, slot)
+	if sp == null: return _err("could not read splat image for slot " + str(slot))
+	if tex != null:
+		level.Terrain.SetTexture(tex, slot)
+	return sp
 
 func _open_splat(level, slot : int):
 	if slot >= 4:
@@ -5480,7 +5971,10 @@ func _usable_splat(img) -> bool:
 func _slot_unbound(level, slot : int):
 	if slot < 4 or not level.Terrain.has_method("GetTexture"):
 		return null
-	if level.Terrain.GetTexture(slot) != null:
+	# Unexpanded, slots 4-7 do not exist yet, and expanding leaves them empty.
+	var expanded = not level.Terrain.has_method("get_ExpandedSlots") \
+		or level.Terrain.get_ExpandedSlots()
+	if expanded and level.Terrain.GetTexture(slot) != null:
 		return null
 	return _err(("terrain slot %d has no texture yet. Assign one with " +
 		"set_terrain_slot(slot=%d, asset=...) or pass asset= with this call.") % [slot, slot])
@@ -5526,7 +6020,7 @@ func _splat_paint(sp, ix : int, iy : int, rate : float) -> void:
 	sp.img2.set_pixel(ix, iy, Color(w[4], w[5], w[6], w[7]))
 
 func _close_splat(level, sp) -> void:
-	if sp.img2 == null:
+	if sp.img2 == null or not _splat2_ok(level.Terrain):
 		level.Terrain.RestoreSplat(sp.img)
 	else:
 
@@ -5549,33 +6043,61 @@ func _splat_set_channel(c : Color, ch : int, rate : float) -> Color:
 			w[i] = 0.0
 	return Color(w[0], w[1], w[2], w[3])
 
-# Even-odd point-in-polygon test (ray cast). `poly` is an array of Vector2.
-func _point_in_poly(pt : Vector2, poly : Array) -> bool:
-	var inside = false
-	var n = poly.size()
-	var j = n - 1
-	for i in range(n):
-		var a = poly[i]
-		var b = poly[j]
-		if ((a.y > pt.y) != (b.y > pt.y)) and \
-				(pt.x < (b.x - a.x) * (pt.y - a.y) / (b.y - a.y) + a.x):
-			inside = not inside
-		j = i
-	return inside
-
-# ---------------------------------------------------------------------------
-# Modify / delete
-# ---------------------------------------------------------------------------
-
 func _move_element(req : Dictionary) -> Dictionary:
 	var node = _resolve(req)
 	if node == null: return _err("no element with id " + str(req.get("id")))
+	# An element another request is moving into or out of the map this frame
+	# has no parent yet; editing it then reads a stale tree.
+	var pending = _tree_pending_error([node])
+	if pending != "": return _err(pending)
 	if _is_text(node):
 		node.rect_position = _xy(req, node.rect_position)
 		return _ok({ "id": req.get("id"), "position": _vec(node.rect_position) })
 	if not (node is Node2D): return _err("element is not movable")
+	if _is_mounted_portal(node):
+		return _err("a wall-mounted portal moves with its wall: move the wall " +
+			"(move_elements with both ids), or delete it and add_portal again. " +
+			"No changes were made.")
+	if _is_wall(node):
+		# A wall saves its points, not its node transform, so moving the node
+		# moved it on screen until the map was reopened. Bake the move
+		# into the points as move_elements does; x/y name the wall's centre.
+		var group = _movable_group([_id(node)])
+		if not group["unsupported"].empty():
+			return _err("cannot move this wall: " + str(group["unsupported"][0]["reason"]))
+		var centre = _group_centre(group["nodes"])
+		var target = _xy(req, centre)
+		_transform_group(group, target - centre, 0.0, centre)
+		return _ok({ "id": req.get("id"), "position": _vec(target), "anchor": "centre",
+			"moved": group["moved"] })
 	node.position = _xy(req, node.position)
 	return _ok({ "id": req.get("id"), "position": _vec(node.position) })
+
+func _is_wall(node) -> bool:
+	return node.has_method("set_Points") and node.has_method("RemakeLines") \
+		and node.get("Portals") != null
+
+func _is_object(node) -> bool:
+	return node is Node2D and _kind_name(node) == "object"
+
+# Decided by the parent, not by comparing it with the CURRENT level's Portals:
+# ids are world-wide, so a freestanding portal on another level was taken for
+# a wall-mounted one. A mounted portal's parent is its wall.
+func _is_free_portal(node) -> bool:
+	if not is_instance_valid(node) or node.get("WallID") == null or node.get("Direction") == null:
+		return false
+	var parent = node.get_parent()
+	return parent != null and not parent.has_method("InsertPortal")
+
+# The kind get_element reports, for refusals that name it.
+func _kind_name(node) -> String:
+	return str(_describe(node, false).get("kind", "unknown"))
+
+# A portal mounted in a wall: the wall saves where it sits (WallDistance), so
+# its own node transform is not what reaches the file.
+func _is_mounted_portal(node) -> bool:
+	return node.get("WallID") != null and node.get("Direction") != null \
+		and not _is_free_portal(node)
 
 # Resolve once, deduplicate, and do not detach a mounted portal from its wall.
 func _movable_group(ids) -> Dictionary:
@@ -5599,7 +6121,7 @@ func _movable_group(ids) -> Dictionary:
 		var kind = "text" if _is_text(node) else KIND_NAMES.get(Global.Editor.Tools["SelectTool"].GetSelectableType(node), "unknown")
 		# Native selectable type codes differ between free and mounted portals.
 		# Ownership is authoritative; a free portal also carries a dummy WallID.
-		if node.get_parent() == Global.World.GetCurrentLevel().Portals:
+		if _is_free_portal(node):
 			kind = "portal"
 		elif node.get("WallID") != null and node.get("Direction") != null:
 			kind = "wall_portal"
@@ -5688,6 +6210,8 @@ func _move_elements(req : Dictionary) -> Dictionary:
 	if req.has("pivot_x") != req.has("pivot_y"): return _err("provide both pivot_x and pivot_y")
 	var offset = Vector2(float(req.get("dx", 0.0)), float(req.get("dy", 0.0)))
 	var group = _movable_group(ids)
+	var pending = _tree_pending_error(group["nodes"])
+	if pending != "": return _err(pending)
 	var centre = _group_centre(group["nodes"])
 	if req.has("pivot_x"): centre = Vector2(req["pivot_x"], req["pivot_y"])
 	var angle = deg2rad(float(req.get("rotation", 0.0)))
@@ -5704,12 +6228,25 @@ func _modify_object(req : Dictionary) -> Dictionary:
 	if bad_modify_layer != null: return bad_modify_layer
 	var node = _resolve(req)
 	if node == null: return _err("no element with id " + str(req.get("id")))
+	# An element another request is moving into or out of the map this frame
+	# has no parent yet; editing it then reads a stale tree.
+	var pending = _tree_pending_error([node])
+	if pending != "": return _err(pending)
 	if _is_light(node):
 		return _modify_light(req, node)
 
 	if req.has("color") and str(req.get("color", "")) != "":
 		return _err("colour is baked at placement and cannot be changed after: " +
 			"pass color to place_object when creating the object")
+	# Only an object's and a free-standing portal's transform is saved. A wall
+	# saves its points and a mounted portal its place in the wall, so a scale
+	# or rotation there showed until the map was reopened.
+	if (req.has("scale") or req.has("rotation")) \
+			and not (_is_object(node) or _is_free_portal(node)):
+		return _err(("scale and rotation apply to objects and free-standing portals; " +
+			"element %s is a %s, whose saved shape would not keep them. Use " +
+			"move_elements(rotation=...) to turn a wall. No changes were made.")
+			% [str(req.get("id")), _kind_name(node)])
 
 	if (req.has("scale") or req.has("rotation")) and _patch_is_sheared(node):
 		if not _patch_verified():
@@ -5729,18 +6266,11 @@ func _modify_object(req : Dictionary) -> Dictionary:
 	if req.has("block_light") and node.has_method("SetBlockLight"):
 
 		_apply_block_light(node, bool(req["block_light"]))
-	var modulated = false
-	if req.has("modulate") and str(req.get("modulate", "")) != "":
-		if not _modulate_requested(req):
-			return _err("'modulate' must be a hex colour like '#3366ff', got: " + str(req["modulate"]))
-		modulated = _set_node_modulate(node, _color(req["modulate"], Color(1, 1, 1)))
 
 	if req.has("layer") and node is Node2D:
 		node.z_index = int(req["layer"])
-	var out = _describe(node)
-	if modulated:
-		out["modulate_applied"] = true
-	return _ok(out)
+	# Describe LAST, so the response reflects every change this call made.
+	return _ok(_describe(node))
 
 func _modify_light(req : Dictionary, node) -> Dictionary:
 	var bad_light_color = _bad_color(req, ["color"])
@@ -5767,6 +6297,13 @@ func _duplicate_object(req : Dictionary) -> Dictionary:
 	if level == null: return _err("no map open")
 	var src = _resolve(req)
 	if src == null: return _err("no element with id " + str(req.get("id")))
+	# An element another request is moving into or out of the map this frame
+	# has no parent yet; editing it then reads a stale tree.
+	var pending = _tree_pending_error([src])
+	if pending != "": return _err(pending)
+	if not _is_object(src) or _is_preview(src):
+		return _err(("duplicate_object copies objects only; element %s is a %s. " +
+			"No changes were made.") % [str(req.get("id")), _kind_name(src)])
 	if src.get("Texture") == null: return _err("element has no Texture to duplicate")
 	var source_tint = _read_node_modulate(src)
 	if source_tint != null and source_tint != Color(1, 1, 1, 1):
@@ -5819,6 +6356,9 @@ func _delete_elements(req : Dictionary) -> Dictionary:
 			"back with list_elements: an element deleted earlier is already gone, " +
 			"and ids are not reused.") % str(unknown))
 	for entry in order:
+		# Before the prop check, which reads renderers a pending node lacks.
+		var pending = _tree_pending_error([entry["node"]])
+		if pending != "": return _err(pending)
 		var blocked = _prop_detach_error(entry["node"])
 		if blocked != "": return _err(blocked)
 	for entry in order:
@@ -5833,9 +6373,10 @@ func _delete_element(req : Dictionary) -> Dictionary:
 	var node = Global.World.GetNodeByID(id)
 	if node == null:
 		return _err("no element with id %d" % id)
+	var pending = _tree_pending_error([node])
+	if pending != "": return _err(pending)
 	var blocked = _prop_detach_error(node)
 	if blocked != "": return _err(blocked)
-	var parent = node.get_parent()
 	_detach_node(node, id)
 	return _ok({ "deleted": true, "id": id, "undoable": true })
 
@@ -5870,6 +6411,7 @@ func _set_level(req : Dictionary) -> Dictionary:
 			break
 	if index == -1:
 		return _err("no level with id %d" % id)
+	_clear_selection()
 	Global.World.SetLevel(index, false)
 	_rearm_active_tool()
 
@@ -5952,7 +6494,7 @@ func _trim_repair(snap : Dictionary, left : int, top : int) -> void:
 		var img2 = _trim_cut(entry["splat2"], left, top, now.get_size())
 		if img == null:
 			continue
-		if img2 != null and lvl.Terrain.has_method("RestoreSplat2"):
+		if img2 != null and _splat2_ok(lvl.Terrain):
 			lvl.Terrain.RestoreSplat2(img, img2)
 		else:
 			lvl.Terrain.RestoreSplat(img)
@@ -6038,11 +6580,23 @@ func _set_map_size(req : Dictionary) -> Dictionary:
 	var rewired = ok_button != null and not _signal_reaches(ok_button, "pressed", win, "_on_OkayButton_pressed")
 	if rewired:
 		limit = 1000000
+	var better_terrain = _better_terrain_ready()
 	while (right != 0 or bottom != 0 or left != 0 or top != 0) and steps < 32:
 		var dr = int(clamp(right, -limit, limit))
 		var db = int(clamp(bottom, -limit, limit))
 		var dl = int(clamp(left, -limit, limit))
 		var dt = int(clamp(top, -limit, limit))
+
+		if better_terrain != null and ((dl != 0 and dl + dr == 0) or (dt != 0 and dt + db == 0)):
+			if int(Global.World.Width) + max(dr, 0) <= tiles_max \
+					and int(Global.World.Height) + max(db, 0) <= tiles_max:
+				dl = 0
+				dt = 0
+				dr = max(dr, 0)
+				db = max(db, 0)
+			else:
+				dr = min(dr, 0)
+				db = min(db, 0)
 		# The patch repairs a Left/Top trim itself; vanilla needs the bridge to.
 		var repair = null
 		if not rewired and (dl != 0 or dt != 0):
@@ -6055,12 +6609,20 @@ func _set_map_size(req : Dictionary) -> Dictionary:
 		_map_size_side(win, "Left", dl, not rewired)
 		_map_size_side(win, "Right", dr, not rewired)
 		_map_size_side(win, "Bottom", db, not rewired)
+		# Better Terrain Tool reads this step's Left/Top cells in its handler on
+		# the OK button's `pressed`, which only the rewired path emits.
+		if better_terrain != null and not rewired:
+			better_terrain._on_resize_ok_pressed(win)
 		if rewired:
 			ok_button.emit_signal("pressed")
 		else:
 			win.call("_on_OkayButton_pressed")
 		if repair != null:
 			_trim_repair(repair, dl, dt)
+		# It refits its masks once a frame when the size changes; refit per
+		# step, so each step shifts by its own cells.
+		if better_terrain != null:
+			better_terrain._check_map_resize()
 		right -= dr
 		bottom -= db
 		left -= dl
@@ -6090,7 +6652,7 @@ func _set_map_size(req : Dictionary) -> Dictionary:
 	# Every element moved, so history would put things back where they were
 	# before the shift. Forget it rather than undo into the wrong place.
 	var history_cleared = shift != [0, 0] and _forget_history()
-	return _ok({ "width_tiles": w, "height_tiles": h,
+	var reply = { "width_tiles": w, "height_tiles": h,
 		"previous_tiles": [old_w, old_h],
 		"map_size_woxels": [Global.World.WoxelDimensions.x,
 			Global.World.WoxelDimensions.y],
@@ -6098,11 +6660,18 @@ func _set_map_size(req : Dictionary) -> Dictionary:
 		"steps": steps,
 		"content_shift_woxels": shift,
 		"history_cleared": history_cleared,
-		"note": "the top-left origin is kept: the map grows or shrinks on the " +
+		"note": ("the top-left origin is kept: the map grows or shrinks on the " +
 			"right and bottom. Nothing placed is moved, and shrinking does not " +
 			"delete what now lies outside the map" if shift == [0, 0] else
 			"Dungeondraft moved the map's content by content_shift_woxels; " +
-			"shrinking does not delete what now lies outside the map" })
+			"shrinking does not delete what now lies outside the map") }
+	if better_terrain != null:
+		reply["better_terrain_layers"] = "refit"
+	elif shift != [0, 0] and _better_terrain_info().loaded:
+		reply["better_terrain_warning"] = ("Better Terrain Tool %s has not been checked " +
+			"with this bridge, so its layers may not have moved with the content") \
+			% _better_terrain_info().version
+	return _ok(reply)
 
 # ---------------------------------------------------------------------------
 # Capture
@@ -6577,6 +7146,16 @@ func _element_rect(node):
 
 func _select_elements(req : Dictionary) -> Dictionary:
 	var stool = Global.Editor.Tools["SelectTool"]
+	# An element another request is moving into or out of the map this frame
+	# has no parent yet; selecting it then reads a stale tree. Refuse before
+	# the tool is touched, so a refusal has no side effect.
+	var wanted := []
+	for ident in req.get("ids", []):
+		var wanted_node = Global.World.GetNodeByID(int(ident))
+		if wanted_node != null:
+			wanted.append(wanted_node)
+	var pending = _tree_pending_error(wanted)
+	if pending != "": return _err(pending)
 
 	stool.Enable()
 	_select_tool_enabled = true
@@ -6694,8 +7273,7 @@ func _opaque_rect(tex) -> Array:
 func _describe(node, want_points : bool = true, want_opaque : bool = false) -> Dictionary:
 	# A wall-mounted portal carries a WallID script var and lives under its wall;
 	# describe it richly (position + outward normal) like list_elements does.
-	if node.get("WallID") != null and node.get("Direction") != null \
-			and node.get_parent() != Global.World.GetCurrentLevel().Portals:
+	if _is_mounted_portal(node):
 		var parent = node.get_parent()
 		if parent != null:
 			return _describe_wall_portal(node, parent)
@@ -6721,7 +7299,7 @@ func _describe(node, want_points : bool = true, want_opaque : bool = false) -> D
 	var stool = Global.Editor.Tools["SelectTool"]
 	var t = stool.GetSelectableType(node)
 	var d := { "id": _id(node), "kind": KIND_NAMES.get(t, "unknown") }
-	if node.get_parent() == Global.World.GetCurrentLevel().Portals: d["kind"] = "portal"
+	if _is_free_portal(node): d["kind"] = "portal"
 	if node is Node2D:
 		d["position"] = _vec(node.position)
 		d["rotation"] = rad2deg(node.rotation)
@@ -6844,50 +7422,18 @@ func _texture_path(node, kind : int) -> String:
 var _asset_index := {}
 var _asset_index_packs := ""
 
-func _mask_stats(tex) -> Dictionary:
-	if tex == null or not tex.has_method("get_data"):
-		return {}
-	var img = tex.get_data()
-	if img == null:
-		return {}
-	var tw = img.get_width()
-	var th = img.get_height()
-	if tw < 2 or th < 2:
-		return {}
-	img.lock()
-	var hues := []
-	var sats := []
-	for j in range(24):
-		for i in range(24):
-			var px = int(float(i) / 23.0 * float(tw - 1))
-			var py = int(float(j) / 23.0 * float(th - 1))
-			var col = img.get_pixel(px, py)
-			if col.a < 0.5:
-				continue
-			if col.r > 0.25 and col.r > col.g * 1.8 and col.r > col.b * 1.8:
-				hues.append(col.h)
-				sats.append(col.s)
-	img.unlock()
-	if hues.size() == 0:
-		return {}
-	var hmin = 1.0
-	var hmax = 0.0
-	var hsum = 0.0
-	for hv in hues:
-		var v = hv
-		if v > 0.5:
-			v -= 1.0
-		hmin = min(hmin, v)
-		hmax = max(hmax, v)
-		hsum += v
-	var ssum = 0.0
-	for sv in sats:
-		ssum += sv
-	return { "n": hues.size(), "hue_spread": hmax - hmin,
-		"hue_mean": hsum / float(hues.size()),
-		"sat_mean": ssum / float(sats.size()) }
+var _mask_fractions := {}
 
 func _mask_fraction(tex) -> float:
+	var key = str(tex.resource_path) if tex != null else ""
+	if key != "" and _mask_fractions.has(key):
+		return _mask_fractions[key]
+	var fraction = _measure_mask_fraction(tex)
+	if key != "":
+		_mask_fractions[key] = fraction
+	return fraction
+
+func _measure_mask_fraction(tex) -> float:
 	if tex == null or not tex.has_method("get_data"):
 		return -1.0
 	var img = tex.get_data()
@@ -7013,10 +7559,10 @@ func _asset_listed(category : String, asset) -> bool:
 		_asset_index[category] = known
 	return _asset_index[category].has(asset)
 
+# Each axis on its own: set_camera(x=4000) used to keep both, report success
+# and move nothing.
 func _xy(req : Dictionary, fallback : Vector2) -> Vector2:
-	if req.has("x") and req.has("y"):
-		return Vector2(float(req["x"]), float(req["y"]))
-	return fallback
+	return Vector2(float(req.get("x", fallback.x)), float(req.get("y", fallback.y)))
 
 func _vec(v : Vector2) -> Array:
 	return [v.x, v.y]
@@ -7075,13 +7621,12 @@ func _set_node_color(node, color : Color) -> String:
 		return "SetCustomColor"
 	return ""
 
+# A node tint is not saved by Dungeondraft, so every request for one is refused
+# before anything changes.
 func _refuse_modulate(req : Dictionary):
 	if req.has("modulate") and str(req.get("modulate", "")) != "":
 		return _err("modulate is unavailable because Dungeondraft does not preserve it when saving and reopening. No changes were made.")
 	return null
-
-func _modulate_requested(req : Dictionary) -> bool:
-	return _color_requested(req, "modulate")
 
 # Is req[key] a colour this bridge can actually use? _color() falls back to a
 # default rather than failing, so every caller that cares must ask first.
@@ -7160,6 +7705,10 @@ func _on_save_begin(path, is_backing_up) -> void:
 		print("[mcp-bridge] save begin: %s (backup: %s)" % [_save_path, str(_save_is_backup)])
 
 func _on_save_end() -> void:
+	# A backup writes a copy elsewhere; the map's own file is no newer for it.
+	if not _save_is_backup:
+		_unsaved_edits = 0
+		_unsaved_sessions = {}
 	_save_in_flight = false
 	_save_stale_path = ""
 	_saves_seen += 1
@@ -7197,6 +7746,7 @@ func _save_state() -> Dictionary:
 		"is_backup": _save_is_backup,
 		"last_saved": _last_save_path,
 		"saves_seen": _saves_seen,
+		"unsaved_edits": _unsaved_edits,
 		"tracked": _signals.has("OnSaveBegin") and _signals.has("OnSaveEnd"),
 	}
 	if _save_failed_path != "":
@@ -7285,11 +7835,18 @@ func _checkpoint(req : Dictionary) -> Dictionary:
 	var key = _checkpoint_key(_current_session, label)
 	if not _checkpoints.has(key) and _checkpoints.size() >= MAX_CHECKPOINTS:
 		return _err("%d checkpoints are open; roll back or reuse a label" % MAX_CHECKPOINTS)
+	# The newest APPLIED step: undone steps waiting for redo are above it.
+	var after = _lost_serial
+	if not _undo_stack.empty():
+		after = int(max(after, int(_undo_stack.back().get("serial", 0))))
 	_checkpoints[key] = { "label": label, "session": _current_session,
-		"after": _op_serial, "unrecorded": [], "opened": _clock() }
+		"after": after, "unrecorded": [], "opened": _clock() }
 	return _ok({ "label": label, "history_limit": MAX_UNDO_OPS,
 		"note": "rollback_checkpoint(label) undoes this session's edits from here, " +
 			"in one call, while history still reaches back this far" })
+
+func _checkpoint_lost(cp : Dictionary) -> bool:
+	return _lost_serial > int(cp["after"]) or cp.get("lost", false)
 
 func _steps_since(cp : Dictionary) -> Array:
 	var out := []
@@ -7307,7 +7864,7 @@ func _checkpoint_view(cp : Dictionary) -> Dictionary:
 	return { "label": cp["label"], "mine": str(cp["session"]) == _current_session,
 		"opened": cp["opened"], "steps_since": steps.size(),
 		"other_sessions_steps": foreign,
-		"reachable": _lost_serial <= int(cp["after"]),
+		"reachable": not _checkpoint_lost(cp),
 		"not_reversible": cp["unrecorded"] }
 
 func _list_checkpoints(req : Dictionary) -> Dictionary:
@@ -7326,7 +7883,7 @@ func _rollback_checkpoint(req : Dictionary) -> Dictionary:
 				mine.append(other["label"])
 		return _err("no checkpoint '%s' in this session; open ones: %s" % [label, str(mine)])
 	var cp = _checkpoints[key]
-	if _lost_serial > int(cp["after"]):
+	if _checkpoint_lost(cp):
 		return _err(("history no longer reaches checkpoint '%s': a step made after it " +
 			"was dropped (history keeps %d steps, and %d MB of terrain and cave " +
 			"snapshots). Nothing was changed. Undo step by step what remains, or " +
@@ -7345,31 +7902,43 @@ func _rollback_checkpoint(req : Dictionary) -> Dictionary:
 			"(another assistant, or a second chat). Rolling back would undo their " +
 			"work, so nothing was changed.") % [count, steps.size(), label])
 	var undone := []
+	var skipped := []
 	var stopped = ""
 	var more := false
 
-	var restored := {}
 	while not _undo_stack.empty() and int(_undo_stack.back().get("serial", 0)) > int(cp["after"]):
 		var top = _undo_stack.back()
-		var pending := false
-		for node in _op_nodes(top):
-			if restored.has(node):
-				pending = true
-		if pending:
+		if _tree_pending_error(_op_nodes(top)) != "":
 			more = true
 			break
 		var result = _do_undo()
 		if not result.get("ok", false):
 			stopped = str(result.get("error", ""))
 			break
+		if result["result"].has("skipped"):
+			skipped.append(result["result"]["skipped"])
+			continue
 		if not result["result"].get("undone", false):
 			break
 		undone.append(result["result"]["kind"])
-		if str(top.get("kind", "")) in ["delete", "delete_many"]:
-			for node in _op_nodes(top):
-				restored[node] = true
+	# Steps the checkpoint's map had and an undo since took away come back.
+	var redone := []
+	while not more and stopped == "" and not _redo_stack.empty() \
+			and int(_redo_stack.back().get("serial", 0)) <= int(cp["after"]):
+		if _tree_pending_error(_op_nodes(_redo_stack.back())) != "":
+			more = true
+			break
+		var again = _do_redo()
+		if not again.get("ok", false):
+			stopped = str(again.get("error", ""))
+			break
+		if again["result"].has("skipped"):
+			skipped.append(again["result"]["skipped"])
+			continue
+		redone.append(again["result"]["kind"])
 	var out = { "label": label, "rolled_back": undone.size(), "kinds": undone,
-		"continue": more, "not_reversible": cp["unrecorded"],
+		"continue": more, "not_reversible": cp["unrecorded"], "skipped": skipped,
+		"redone": redone,
 		"undo_depth": _undo_stack.size(), "redo_depth": _redo_stack.size() }
 	if stopped != "":
 		out["stopped"] = ("stopped after %d of %d steps: %s. The rest are still on " +
@@ -7391,6 +7960,11 @@ func _op_nodes(op) -> Array:
 		for entry in op.get("entries", []):
 			nodes.append(entry.get("node"))
 		return nodes
+	if kind == "wall_merge":
+		var nodes := [op.get("survivor"), op.get("absorbed")]
+		for entry in op.get("portals", []):
+			nodes.append(entry.get("node"))
+		return nodes
 	return []
 
 func _note_unrecorded(cmd : String) -> void:
@@ -7406,7 +7980,7 @@ func _checkpoint_warning(result) -> void:
 	for cp in _checkpoints.values():
 		if str(cp["session"]) != _current_session:
 			continue
-		if _lost_serial > int(cp["after"]):
+		if _checkpoint_lost(cp):
 			result["result"]["checkpoint_warning"] = ("checkpoint '%s' can no longer be " +
 				"rolled back: history has dropped a step made after it") % cp["label"]
 			return
@@ -7492,39 +8066,145 @@ const PATCH_MAP_TILES_MAX := 200
 # Commands that write Dungeondraft's two terrain splats.
 const TERRAIN_PAINT_CMDS := ["paint_terrain", "fill_terrain", "fill_region", "repair_terrain"]
 
-func _patch_info() -> Dictionary:
-	var version = null
+func _moulk_version(unique_id : String, root := ""):
 	if Engine.has_meta("_moulk_upd_registry"):
 		var registry = Engine.get_meta("_moulk_upd_registry")
-		if typeof(registry) == TYPE_DICTIONARY and registry.has(PATCH_ID) \
-				and typeof(registry[PATCH_ID]) == TYPE_DICTIONARY:
-			version = str(registry[PATCH_ID].get("local", ""))
+		if typeof(registry) == TYPE_DICTIONARY and registry.has(unique_id) \
+				and typeof(registry[unique_id]) == TYPE_DICTIONARY:
+			return str(registry[unique_id].get("local", ""))
+	if root != "":
+		return _ddmod_version(root)
+	return null
+
+var _ddmod_version_cache := {}
+
+func _ddmod_version(root : String) -> String:
+	if not _ddmod_version_cache.has(root):
+		var version = ""
+		var f = File.new()
+		if root != "" and f.open(root.plus_file("mod.ddmod"), File.READ) == OK:
+
+			var parsed = _parse_peer_json(f.get_as_text())
+			f.close()
+			if typeof(parsed) == TYPE_DICTIONARY:
+				version = str(parsed.get("version", ""))
+		_ddmod_version_cache[root] = version
+	return _ddmod_version_cache[root]
+
+func _mod_info(version, verified : Array) -> Dictionary:
+	if version == null:
+		return { "loaded": false }
+	var parts = str(version).split(".")
+	var minor = "%s.%s" % [parts[0], parts[1]] if parts.size() >= 2 else ""
+	return { "loaded": true, "version": str(version), "verified": minor in verified }
+
+func _patch_info() -> Dictionary:
+	var version = _moulk_version(PATCH_ID)
 
 	if version == null and Engine.has_meta("terrain_slots_extended_singleton"):
 		version = ""
-	if version == null:
+	return _mod_info(version, PATCH_VERIFIED)
+
+const THEME_SEARCH_ID := "Moulk.ThemeSearch"
+const THEME_SEARCH_VERIFIED := ["1.0"]
+const THEME_TERMS_MAX := 8
+const THEME_MAX_CHARS := 64
+
+# A mod's live instance, published as Engine meta `key`, or null.
+func _mod_impl(key : String):
+	if not Engine.has_meta(key):
+		return null
+	var impl = Engine.get_meta(key)
+	if typeof(impl) != TYPE_OBJECT or not is_instance_valid(impl):
+		return null
+	return impl
+
+func _mod_call_ok(obj, name : String, _count : int) -> bool:
+	return typeof(obj) == TYPE_OBJECT and is_instance_valid(obj) and obj.has_method(name)
+
+func _theme_search_info() -> Dictionary:
+	var impl = _mod_impl("theme_search_impl")
+	if impl == null:
 		return { "loaded": false }
-	var parts = version.split(".")
-	var minor = "%s.%s" % [parts[0], parts[1]] if parts.size() >= 2 else ""
-	return { "loaded": true, "version": version, "verified": minor in PATCH_VERIFIED }
+	var g = impl.get("_g")
+	var root = str(g.get("Root", "")) if typeof(g) == TYPE_DICTIONARY else ""
+	return _mod_info(_moulk_version(THEME_SEARCH_ID, root), THEME_SEARCH_VERIFIED)
+
+# The words a theme stands for, as Theme Search resolves it, limited to words
+# Dungeondraft's object index holds. Read-only: the server searches them.
+func _theme_terms(req : Dictionary) -> Dictionary:
+	var theme = str(req.get("theme", "")).strip_edges()
+	if theme == "":
+		return _err("theme is required")
+	if theme.length() > THEME_MAX_CHARS:
+		return _err("theme must be at most %d characters" % THEME_MAX_CHARS)
+	var info = _theme_search_info()
+	if not info.loaded:
+		return _err("Theme Search is not loaded in this Dungeondraft; search " +
+			"with `searches` instead")
+	if not info.verified:
+		return _err("Theme Search %s has not been checked with this bridge; only %s are used. Search with `searches` instead"
+			% [info.version, str(THEME_SEARCH_VERIFIED)])
+	var impl = _mod_impl("theme_search_impl")
+	if not _mod_call_ok(impl, "_terms_for", 1) or impl.get("ThemeSearchData") == null:
+		return _err("Theme Search has not finished loading its themes")
+	var panel = Global.Editor.get("ObjectLibraryPanel")
+	var index = panel.get("searchEngine") if panel != null and is_instance_valid(panel) else null
+	if typeof(index) != TYPE_DICTIONARY or index.size() == 0:
+		return _err("Dungeondraft's object index is not ready yet")
+	var terms = impl._terms_for(theme)
+	if typeof(terms) != TYPE_ARRAY:
+		return _err("Theme Search returned no terms for %s" % theme)
+	var related = impl.get("_related_themes")
+	var used := []
+	var in_index := 0
+	for term in terms:
+		var word = str(term).to_lower()
+		if word == "" or used.has(word) or not index.has(word):
+			continue
+		var textures = index[word]
+		if (typeof(textures) == TYPE_ARRAY or typeof(textures) == TYPE_DICTIONARY) and textures.empty():
+			continue
+		in_index += 1
+		if used.size() < THEME_TERMS_MAX:
+			used.append(word)
+	return _ok({ "theme": theme,
+		# _terms_for answers an unknown word with only that word.
+		"found": not (terms.size() == 1 and str(terms[0]) == theme.to_lower()),
+		"terms": used, "words_in_index": in_index,
+		"related_themes": related if typeof(related) == TYPE_ARRAY else [] })
+
+const BETTER_TERRAIN_ID := "Moulk.BetterTerrainTool"
+const BETTER_TERRAIN_VERIFIED := ["1.1"]
+
+const BETTER_TERRAIN_METHODS := { "_on_resize_ok_pressed": 1, "_check_map_resize": 0,
+	"_flush_persist": 0 }
+
+func _better_terrain_info(impl = null) -> Dictionary:
+	if impl == null:
+		impl = _mod_impl("BetterTerrainTool.instance")
+	if impl == null:
+		return { "loaded": false }
+	return _mod_info(_moulk_version(BETTER_TERRAIN_ID, str(impl.get("_root"))), BETTER_TERRAIN_VERIFIED)
+
+# The mod's instance when the bridge may drive it, else null.
+func _better_terrain_ready():
+	var impl = _mod_impl("BetterTerrainTool.instance")
+	if impl == null or not _better_terrain_info(impl).verified:
+		return null
+	for method in BETTER_TERRAIN_METHODS:
+		if not _mod_call_ok(impl, method, BETTER_TERRAIN_METHODS[method]):
+			return null
+	return impl
 
 const SOFT_SHADOWS_ID := "Moulk.SoftShadows"
 const SOFT_SHADOWS_VERIFIED := ["1.7"]
 
 func _soft_shadows_info() -> Dictionary:
-	var version = null
-	if Engine.has_meta("_moulk_upd_registry"):
-		var registry = Engine.get_meta("_moulk_upd_registry")
-		if typeof(registry) == TYPE_DICTIONARY and registry.has(SOFT_SHADOWS_ID) \
-				and typeof(registry[SOFT_SHADOWS_ID]) == TYPE_DICTIONARY:
-			version = str(registry[SOFT_SHADOWS_ID].get("local", ""))
+	var version = _moulk_version(SOFT_SHADOWS_ID)
 	if version == null and Engine.has_meta("dropshadow_objects_singleton"):
 		version = ""
-	if version == null:
-		return { "loaded": false }
-	var parts = version.split(".")
-	var minor = "%s.%s" % [parts[0], parts[1]] if parts.size() >= 2 else ""
-	return { "loaded": true, "version": version, "verified": minor in SOFT_SHADOWS_VERIFIED }
+	return _mod_info(version, SOFT_SHADOWS_VERIFIED)
 
 func _soft_shadows_module(ref : String):
 	var refs = Global.ModMapData.get("_dropshadow_refs")
@@ -7556,7 +8236,8 @@ func _soft_shadows_copy_node_data(src, dst) -> Array:
 			continue
 		var cfg = store[from].duplicate(true)
 		if row[0] == "objects":
-			if not module.has_method("save_shadow_data") or not module.has_method("_deferred_create_shadow"):
+			if not _mod_call_ok(module, "save_shadow_data", 2) \
+					or not _mod_call_ok(module, "_deferred_create_shadow", 2):
 				continue
 			if cfg.has("shadow_color") and typeof(cfg["shadow_color"]) == TYPE_STRING:
 				cfg["shadow_color"] = Color(cfg["shadow_color"])
@@ -7564,7 +8245,7 @@ func _soft_shadows_copy_node_data(src, dst) -> Array:
 			if cfg.get("enabled", false):
 				module._deferred_create_shadow(dst, cfg)
 		else:
-			if not module.has_method("_apply_clone_config"):
+			if not _mod_call_ok(module, "_apply_clone_config", 2):
 				continue
 			module._apply_clone_config(dst, cfg)
 		copied.append(row[2])
@@ -7641,13 +8322,17 @@ func _set_soft_shadow(req : Dictionary) -> Dictionary:
 		var node = Global.World.GetNodeByID(int(raw))
 		if node == null:
 			return _err("no element with id %s; nothing was changed" % str(raw))
+		# Mid tree change the element has no parent yet; see _move_element.
+		var pending = _tree_pending_error([node])
+		if pending != "": return _err(pending)
 		var t = stool.GetSelectableType(node)
 		if not SOFT_SHADOW_REFS.has(t):
 			return _err("element %s is a %s; soft shadows are set on objects, walls and paths. Nothing was changed" % [str(raw), KIND_NAMES.get(t, "unknown")])
 		var ref = SOFT_SHADOW_REFS[t]
 		var module = _soft_shadows_module(ref)
-		if module == null or not module.has_method("create_shadow") \
-				or not module.has_method("remove_shadow") or not module.has_method("save_shadow_data"):
+		if module == null or not _mod_call_ok(module, "create_shadow", 2) \
+				or not _mod_call_ok(module, "remove_shadow", 1) \
+				or not _mod_call_ok(module, "save_shadow_data", 2):
 			return _err("Soft Shadows' %s module is not available; nothing was changed" % ref)
 		_id(node)
 		var before = _soft_shadow_saved(node)
@@ -7704,9 +8389,7 @@ const ANIMATED_DOORS_VERIFIED := ["1.0"]
 const ANIMATED_DOOR_MAX_IDS := 100
 const ANIMATED_DOOR_TYPES := { "door": 1, "secret": 2, "window": -1 }
 const ANIMATED_DOOR_ANIMATIONS := ["swing", "slide", "swivel", "ascend", "descend"]
-const ANIMATED_DOOR_STATES := ["closed", "open", "locked"]
 var _animated_door_op = null
-var _animated_doors_version_cache := {}
 
 func _animated_doors_controller():
 	if not Engine.has_meta("AnimatedDoors.controller"):
@@ -7722,20 +8405,11 @@ func _animated_doors_info() -> Dictionary:
 	var c = _animated_doors_controller()
 	if c == null:
 		return { "loaded": false }
-	var root = str(c.get("mod_root"))
-	if not _animated_doors_version_cache.has(root):
-		var version = ""
-		var f = File.new()
-		if root != "" and f.open(root.plus_file("mod.ddmod"), File.READ) == OK:
-			var parsed = JSON.parse(f.get_as_text())
-			f.close()
-			if parsed.error == OK and typeof(parsed.result) == TYPE_DICTIONARY:
-				version = str(parsed.result.get("version", ""))
-		_animated_doors_version_cache[root] = version
-	var version = _animated_doors_version_cache[root]
-	var parts = version.split(".")
-	var minor = "%s.%s" % [parts[0], parts[1]] if parts.size() >= 2 else ""
-	return { "loaded": true, "version": version, "verified": minor in ANIMATED_DOORS_VERIFIED }
+	return _mod_info(_ddmod_version(str(c.get("mod_root"))), ANIMATED_DOORS_VERIFIED)
+
+const ANIMATED_DOORS_CALLS := [["doors", "has_component", 1], ["doors", "get_component", 1],
+	["adapter", "exporting", 0], ["adapter", "list_assets", 0], ["", "_edit_ids", 2],
+	["", "apply_history", 3], ["", "_refresh", 0]]
 
 func _animated_doors_ready():
 	var info = _animated_doors_info()
@@ -7743,6 +8417,12 @@ func _animated_doors_ready():
 		return "Animated Doors is not loaded in this Dungeondraft"
 	if not info.verified:
 		return "Animated Doors %s has not been checked with this bridge; only %s are driven" % [info.version, str(ANIMATED_DOORS_VERIFIED)]
+	var c = _animated_doors_controller()
+	for row in ANIMATED_DOORS_CALLS:
+		var target = c if row[0] == "" else c.get(row[0])
+		if not _mod_call_ok(target, row[1], row[2]):
+			return ("Animated Doors %s no longer offers %s with %d argument(s); " +
+				"nothing was changed") % [info.version, row[1], row[2]]
 	return null
 
 # A node's door settings when it is a declared door, else null.
@@ -7840,6 +8520,9 @@ func _set_animated_door(req : Dictionary) -> Dictionary:
 		var node = Global.World.GetNodeByID(int(raw))
 		if node == null:
 			return _err("no element with id %s; nothing was changed" % str(raw))
+		# Mid tree change the element has no parent yet; see _move_element.
+		var pending = _tree_pending_error([node])
+		if pending != "": return _err(pending)
 		if not node in eligible:
 			var kind = KIND_NAMES.get(stool.GetSelectableType(node), "unknown")
 			if kind in ["wall_portal", "portal"] and node.get("IsFreestanding") == false:
@@ -7879,7 +8562,7 @@ func _set_animated_door(req : Dictionary) -> Dictionary:
 
 func _animated_door_replay(op : Dictionary, undo : bool) -> void:
 	var c = _animated_doors_controller()
-	if c == null or c.generation != op["generation"]:
+	if c == null or c.generation != op["generation"] or _animated_doors_ready() != null:
 		return
 	var changes := []
 	for entry in op["entries"]:
@@ -7899,7 +8582,7 @@ func _animated_doors_copy_node_data(src, dst) -> Array:
 	if target.read_only:
 		return []
 	target.data = data
-	if c.get("standalone") != null:
+	if c.get("standalone") != null and _mod_call_ok(c.standalone, "flush", 0):
 		c.standalone.flush()
 	c._refresh()
 	return ["animated door"]
@@ -7966,6 +8649,8 @@ func _patch_wall_ids() -> Dictionary:
 
 # Runs the frame after a bridge edit, once deferred attaches have landed.
 func _patch_after_edit(walls_before : Dictionary, groups_touched := 0) -> void:
+	if Global.World == null or not is_instance_valid(Global.World):
+		return
 	_patch_adopt_text()
 	if groups_touched == 1 or (groups_touched == 2 and _patch_map_has_groups()):
 		_patch_save_groups()
@@ -8315,6 +9000,7 @@ func _err(msg) -> Dictionary:
 
 const SNAP_DEFAULT_LABELS := ["Place exactly where asked", "Snap to my grid"]
 const SNAP_DEFAULT_VALUES := ["none", "auto"]
+const PANEL_OFFICIAL := "Battlemap MCP official releases:\ngithub.com/thekannen/battlemap-mcp"
 
 func _register_tool():
 	# CreateButton loads its icon argument: "" logged "Error opening file ''"
@@ -8348,6 +9034,9 @@ func _register_tool():
 		bool(settings.get("update_check", true)))
 	if updates != null:
 		updates.connect("toggled", self, "_on_panel_update_check")
+	_update_notice = _update_notice_text(settings)
+	if _update_notice != "":
+		_panel_label(panel, "update", _update_notice)
 	var chosen = SNAP_DEFAULT_VALUES.find(str(settings.get("snap_default", "none")))
 	var snap = panel.CreateLabeledDropdownMenu("mcp_snap_default", "Placements",
 		SNAP_DEFAULT_LABELS, SNAP_DEFAULT_LABELS[max(chosen, 0)])
@@ -8370,9 +9059,13 @@ func _register_tool():
 	_panel_label(panel, "output", "")
 
 	panel.CreateNote("Pause, updates, placements and captures belong to you: " +
-		"your assistant can read them but cannot change them. Verbose log is " +
-		"for troubleshooting, either of you can switch it, and it lasts until " +
-		"Dungeondraft closes.")
+		"your assistant can read them but cannot change them. This mod never " +
+		"downloads anything: your assistant updates, after you agree. Verbose " +
+		"log is for troubleshooting, either of you can switch it, and it lasts " +
+		"until Dungeondraft closes.")
+	panel.CreateSeparator()
+	# Two lines, so a Label (which does not wrap) cannot widen the panel.
+	panel.CreateLabel(PANEL_OFFICIAL)
 	_refresh_panel()
 
 func _panel_icon() -> String:
@@ -8435,32 +9128,63 @@ func _refresh_panel() -> void:
 func _captures_text(keep : int) -> String:
 	return "Keep the last %d screenshots and exports" % keep
 
+# The panel's update line: shown only with Check for updates on, and only for
+# a release newer than this bridge. Two short lines, since a Label does not wrap.
+var _update_notice := ""
+
+func _update_notice_text(settings : Dictionary) -> String:
+	var base = _state_directory()
+	if base == "" or not bool(settings.get("update_check", true)):
+		return ""
+	var f = File.new()
+	var path = base.plus_file(UPDATE_NOTICE_FILE)
+	if f.open(path, File.READ) != OK:
+		return ""
+	var text = f.get_buffer(min(f.get_len(), 4096)).get_string_from_utf8()
+	f.close()
+	var notice = _parse_peer_json(text)
+	if typeof(notice) != TYPE_DICTIONARY:
+		return ""
+	var latest = str(notice.get("latest", ""))
+	if not _version_newer(latest, _bridge_version):
+		return ""
+	return "Version %s is available.\nAsk your AI assistant to update." % latest
+
+func _version_newer(candidate : String, current : String) -> bool:
+	var a = _version_parts(candidate)
+	var b = _version_parts(current)
+	if a.empty() or b.empty():
+		return false
+	for i in range(3):
+		if a[i] != b[i]:
+			return a[i] > b[i]
+	return false
+
+func _version_parts(text : String) -> Array:
+	var parts = text.split(".")
+	if parts.size() != 3:
+		return []
+	var out = []
+	for part in parts:
+		if not part.is_valid_integer() or part.begins_with("-") or part.length() > 4:
+			return []
+		out.append(int(part))
+	return out
+
 func _settings_path() -> String:
 	var base = _state_directory()
 	return base.plus_file(SETTINGS_FILE) if base != "" else ""
 
 func _read_settings() -> Dictionary:
-	var path = _settings_path()
-	var f = File.new()
-	if path == "" or not f.file_exists(path) or f.open(path, File.READ) != OK:
-		return {}
-	var parsed = JSON.parse(f.get_as_text())
-	f.close()
-	if parsed.error != OK or typeof(parsed.result) != TYPE_DICTIONARY:
-		return {}
-	return parsed.result
+	return _read_json_file(_settings_path())
 
 # Only the _on_panel_* handlers call this; check_engine_guards enforces it.
 func _panel_write_setting(key : String, value) -> void:
 	var settings = _read_settings()
 	settings[key] = value
 	var path = _settings_path()
-	var f = File.new()
-	if path == "" or f.open(path, File.WRITE) != OK:
+	if not _write_json_file(path, settings):
 		print("[mcp-bridge] could not write %s" % path)
-		return
-	f.store_line(JSON.print(settings, "\t"))
-	f.close()
 
 func _on_panel_pause(pressed : bool) -> void:
 	_paused = pressed
@@ -8472,6 +9196,10 @@ func _on_panel_undo() -> void:
 		return
 	var result = _do_undo()
 	if result.get("ok", false) and result["result"].get("undone", false):
+		# The map changed since its last save, as any bridge edit does; the
+		# panel is the user's, so it is counted as no session's.
+		_unsaved_edits += 1
+		_unsaved_sessions["panel"] = true
 		_set_panel_text("last", "Undid the assistant's %s at %s" % [result["result"]["kind"], _clock()])
 	elif result.get("ok", false):
 		_set_panel_text("last", "Nothing of the assistant's to undo")
@@ -8556,6 +9284,8 @@ func _merge_walls(req : Dictionary) -> Dictionary:
 		var wall = Global.World.GetNodeByID(int(value))
 		if wall == null or wall.get_parent() != level.Walls or not wall.has_method("InsertPortal"):
 			return _err("each ID must identify a wall on the current level")
+		var pending = _tree_pending_error([wall])
+		if pending != "": return _err(pending)
 		if not (int(wall.Type) in [0, 1]) or wall.Loop:
 			return _err("merge supports open automatic/manual walls, not loops or cave walls")
 		if wall.position != Vector2() or wall.rotation != 0 or wall.scale != Vector2(1, 1):
@@ -8601,6 +9331,9 @@ func _merge_walls(req : Dictionary) -> Dictionary:
 	var entries := []
 	for wall in walls:
 		for portal in wall.Portals:
+			# A door another request is re-attaching has no parent yet.
+			var door_pending = _tree_pending_error([portal])
+			if door_pending != "": return _err(door_pending)
 			var anchor = _merge_portal_anchor(joined, portal.position)
 			if anchor < 0: return _err("a mounted portal does not lie on the merged run")
 
@@ -8663,6 +9396,8 @@ func _apply_wall_merge(op, undoing : bool):
 		# InsertPortal adds membership and defers parenting; do not add twice.
 		destination.InsertPortal(portal, true)
 		Global.World.SetNodeID(portal, int(entry.id))
+		# Parentless until next frame: a same-frame delete must be refused.
+		_note_tree_pending(portal)
 	# Native portal insertion rebuilds its destination. Only refresh walls
 	# without portals explicitly; a duplicate rebuild corrupts pending children.
 	if survivor.Portals.empty(): survivor.RemakeLines()

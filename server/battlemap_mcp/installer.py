@@ -18,6 +18,7 @@ from typing import Any
 
 from .bridge_client import PROTOCOL_VERSION, BridgeClient
 from .errors import BridgeError, BridgeHandshakeUntrustedError
+from .signed_manifest import parse_version
 
 
 class InstallConflictError(RuntimeError):
@@ -155,16 +156,33 @@ def latest_log_evidence(data_dir: Path) -> LogEvidence:
     )
 
 
-def live_bridge_identity() -> LiveIdentity:
-    """Compare authenticated running source with this package, independent of logs."""
-    script = Path(payload_root()) / "scripts" / "tools" / "mcp_bridge.gd"
+def package_bridge_sha256() -> str | None:
+    """SHA-256 of this package's bridge source, prepared the way the bridge hashes itself.
+
+    Dungeondraft compiles a mod from its text with a header of its own
+    prepended; the bridge hashes what was compiled minus that header, which is
+    this file's text. Carriage returns are dropped on both sides so a CRLF
+    checkout agrees. None when the source cannot be read.
+    """
+    script = Path(str(payload_root())) / "scripts" / "tools" / "mcp_bridge.gd"
     try:
-        source = script.read_bytes().decode("utf-8").replace("\r", "")
+        text = script.read_bytes().decode("utf-8")
     except (OSError, UnicodeError):
+        return None
+    return hashlib.sha256(text.replace("\r", "").encode("utf-8")).hexdigest()
+
+
+def live_bridge_identity(client: Any = None) -> LiveIdentity:
+    """Compare authenticated running source with this package, independent of logs.
+
+    Pass the caller's own client so ping and this check describe one process;
+    a bare client resolves host and port the same way (bridge_client).
+    """
+    expected = package_bridge_sha256()
+    if expected is None:
         return LiveIdentity("unverified", "Packaged bridge source could not be read.")
-    expected = hashlib.sha256(source.encode("utf-8")).hexdigest()
     try:
-        result = BridgeClient().request("ping")
+        result = (client if client is not None else BridgeClient()).request("ping")
     except BridgeHandshakeUntrustedError as exc:
         return LiveIdentity("untrusted", str(exc))
     except (BridgeError, OSError, ValueError) as exc:
@@ -328,6 +346,42 @@ def candidate_mods_dirs(
     return candidates
 
 
+def mods_dir_problem(mods_dir: Path) -> str | None:
+    """Why `mods_dir` is not a folder the bridge may be installed into, or None.
+
+    For a caller that cannot vouch for the path, such as an MCP tool whose
+    argument comes from the model. Accepted: one of
+    candidate_mods_dirs() (it may not exist yet), or an existing folder named
+    `mods` or already holding a mod (a folder with a .ddmod file). A relative
+    path is always refused: it would resolve against the companion's working
+    directory.
+    """
+    if not mods_dir.is_absolute():
+        return f"{mods_dir} is not an absolute path; pass the full path to the mods folder"
+    candidates = candidate_mods_dirs()
+    if any(_same_path(mods_dir, candidate) for candidate in candidates):
+        return None
+    try:
+        if mods_dir.is_dir() and (
+            mods_dir.name.lower() == "mods" or any(mods_dir.glob("*/*.ddmod"))
+        ):
+            return None
+    except OSError:
+        pass
+    return (
+        f"{mods_dir} does not look like a Dungeondraft mods folder (not the configured "
+        "one, not named 'mods', and holding no mod). Candidates: "
+        + ", ".join(str(path) for path in candidates)
+    )
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    try:
+        return first.resolve() == second.resolve()
+    except (OSError, RuntimeError):
+        return first == second
+
+
 def default_mods_dir() -> Path:
     """Choose the configured directory, or an existing platform fallback."""
     configured = configured_mods_dir(dungeondraft_data_dir() / "config.ini")
@@ -447,6 +501,9 @@ def plan_install(mods_dir: Path, now: datetime, *, state_dir: Path) -> InstallPl
         f"another Battlemap MCP Bridge copy is at {path}: Dungeondraft loads it too unless moved"
         for path in others
     )
+    older = downgrade(destination)
+    if older:
+        actions = (older, *actions)
     return InstallPlan(
         destination=destination,
         actions=actions,
@@ -457,8 +514,38 @@ def plan_install(mods_dir: Path, now: datetime, *, state_dir: Path) -> InstallPl
     )
 
 
+def newer_installed_bridge(destination: Path, than: str) -> str | None:
+    """The bridge version installed at `destination` when it is newer than `than`."""
+    try:
+        installed = _bridge_version(destination)
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    found, own = parse_version(installed), parse_version(than)
+    return installed if found and own and found > own else None
+
+
+def downgrade(destination: Path) -> str | None:
+    """Words for replacing a NEWER installed bridge with this package's, or None.
+
+    An update can install the next release's mod while chats still run the
+    older companion; that companion must never put its own older mod back
+    without saying so.
+    """
+    try:
+        own = _bridge_version(Path(str(payload_root())))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    installed = newer_installed_bridge(destination, own)
+    if installed is None:
+        return None
+    return (
+        f"DOWNGRADE: the installed bridge is version {installed}, newer than this "
+        f"companion's {own}; this would replace it with the older one. If an update "
+        "set up a newer companion, start a new chat to use it instead"
+    )
+
+
 def other_copy_backups(plan: InstallPlan) -> tuple[tuple[Path, Path], ...]:
-    """Runtime behavior and validation."""
     return tuple(
         (path, _free_path(_state_backups_dir(plan) / f"{path.name}.backup-{_stamp(plan)}"))
         for path in plan.other_copies
@@ -466,7 +553,6 @@ def other_copy_backups(plan: InstallPlan) -> tuple[tuple[Path, Path], ...]:
 
 
 def _free_path(path: Path) -> Path:
-    """Runtime behavior and validation."""
     candidate, n = path, 2
     while candidate.exists():
         candidate = path.with_name(f"{path.name}-{n}")
@@ -475,7 +561,6 @@ def _free_path(path: Path) -> Path:
 
 
 def _can_remove(path: Path) -> bool:
-    """Runtime behavior and validation."""
     for folder in (path.parent, path):
         probe = folder / f".battlemap-mcp-probe-{secrets.token_hex(8)}"
         try:
@@ -491,7 +576,6 @@ def _can_remove(path: Path) -> bool:
 
 
 def _restore_changed(backup: Path, original: Path) -> None:
-    """Runtime behavior and validation."""
     for source in sorted(backup.rglob("*")):
         target = original / source.relative_to(backup)
         if source.is_dir():
@@ -508,13 +592,32 @@ def _state_backups_dir(plan: InstallPlan) -> Path:
     return plan.records_path.parent / "backups" / _destination_token(plan.destination)
 
 
-def _stamp(plan: InstallPlan) -> str:
-    return plan.now.strftime("%Y%m%dT%H%M%SZ")
+def _stamp(plan: InstallPlan | datetime) -> str:
+    """The UTC stamp every backup and set-aside name carries."""
+    now = plan if isinstance(plan, datetime) else plan.now
+    return now.strftime("%Y%m%dT%H%M%SZ")
 
 
 def _is_link(path: Path) -> bool:
     is_junction = getattr(path, "is_junction", None)
     return path.is_symlink() or bool(is_junction and is_junction())
+
+
+def _refuse_linked_bridge(destination: Path) -> None:
+    """Never replace or remove a bridge folder that is a link.
+
+    A development checkout linked in as the bridge folder is deliberate, and
+    rmtree on a link fails opaquely after the backup is made. Only the
+    bridge folder's own path is checked: a mods folder that is itself a link
+    installs normally.
+    """
+    if _is_link(destination):
+        raise InstallConflictError(
+            f"The bridge folder {destination} is a link (a development checkout?), "
+            "which the installer does not replace or remove. Remove the link itself "
+            "by hand if you want an installed copy; the folder it points to is not "
+            "affected. Nothing was changed."
+        )
 
 
 def apply_install(
@@ -526,6 +629,7 @@ def apply_install(
     up beside the replaced one and removed from the mods folder in the same
     transaction, so Dungeondraft loads one bridge. Nothing is deleted.
     """
+    _refuse_linked_bridge(plan.destination)
     backup_destination = None
     legacy_backups = tuple(
         sorted(plan.destination.parent.glob(f"{plan.destination.name}.backup-*"))
@@ -559,8 +663,7 @@ def apply_install(
             raise InstallConflictError("Existing bridge requires --force to replace")
 
         backup_destination = _free_path(
-            state_backups_dir
-            / f"{plan.destination.name}.backup-{plan.now.strftime('%Y%m%dT%H%M%SZ')}"
+            state_backups_dir / f"{plan.destination.name}.backup-{_stamp(plan)}"
         )
 
     # Stage outside mod discovery before moving any existing installation.
@@ -664,7 +767,7 @@ def apply_codex_skills_install(
     )
     backups_dir = plan.destination.parent / "backups" / "battlemap-mcp"
     backups = tuple(
-        backups_dir / f"{destination.name}.backup-{plan.now.strftime('%Y%m%dT%H%M%SZ')}"
+        backups_dir / f"{destination.name}.backup-{_stamp(plan.now)}"
         for destination in existing_destinations
     )
     legacy_backups = tuple(
@@ -696,32 +799,6 @@ def apply_codex_skills_install(
         backups=backups,
         kept=kept,
     )
-
-
-def install_codex_skills(
-    destination: Path, now: datetime, *, force: bool
-) -> CodexSkillsInstallResult:
-    """Install the complete Codex skill bundle for direct callers and tests."""
-    return apply_codex_skills_install(plan_codex_skills_install(destination, now), force=force)
-
-
-def run_install(
-    mods_dir: Path,
-    *,
-    now: datetime,
-    state_dir: Path,
-    dry_run: bool,
-    force: bool,
-) -> InstallResult:
-    """Plan an installation and apply it only when not running dry."""
-    plan = plan_install(mods_dir, now, state_dir=state_dir)
-    if dry_run:
-        return InstallResult(
-            changed=False,
-            destination=plan.destination,
-            backup_destination=None,
-        )
-    return apply_install(plan, force=force)
 
 
 def doctor(mods_dir: Path, *, state_dir: Path, _payload: Path | None = None) -> DoctorReport:
@@ -820,7 +897,8 @@ def _doctor_copy(destination: Path, *, state_dir: Path, payload: Path | None) ->
 
 def uninstall(mods_dir: Path, *, state_dir: Path) -> InstallResult:
     """Remove only an unchanged bridge directory recorded by this installer."""
-    destination = mods_dir / "battlemap-mcp-bridge"
+    destination = mods_dir / BRIDGE_DIR_NAME
+    _refuse_linked_bridge(destination)
     records_path = state_dir / "battlemap-mcp" / "installs.json"
     records = _load_records(records_path)
     destination_text = str(destination.resolve())
@@ -845,7 +923,7 @@ def uninstall(mods_dir: Path, *, state_dir: Path) -> InstallResult:
 
 def _record_install(plan: InstallPlan) -> None:
     """Persist the payload identity outside Dungeondraft's mod directory."""
-    records = _load_records(plan.records_path)
+    records = _load_records(plan.records_path, set_aside=plan.now)
     entry = {
         "destination": str(plan.destination.resolve()),
         "bridge_version": _bridge_version(plan.destination),
@@ -861,11 +939,33 @@ def _record_install(plan: InstallPlan) -> None:
     _write_records(plan.records_path, records)
 
 
-def _load_records(records_path: Path) -> dict[str, Any]:
-    """Load saved installation ownership records, or initialise their shape."""
+def _load_records(records_path: Path, *, set_aside: datetime | None = None) -> dict[str, Any]:
+    """Load saved installation ownership records, or initialise their shape.
+
+    A truncated or hand-edited file reads as no records: it used to
+    roll back every install and make uninstall raise. Reading never changes
+    it; a caller about to write passes `set_aside`, and the bad file is kept
+    beside it as installs.json.corrupt-<stamp> rather than overwritten.
+    """
+    empty: dict[str, Any] = {"schema": 1, "installs": []}
     if not records_path.is_file():
-        return {"schema": 1, "installs": []}
-    return json.loads(records_path.read_text(encoding="utf-8"))
+        return empty
+    try:
+        records = json.loads(records_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        records = None
+    if (
+        isinstance(records, dict)
+        and isinstance(records.get("installs"), list)
+        and all(isinstance(entry, dict) for entry in records["installs"])
+    ):
+        return records
+    if set_aside is not None:
+        aside = _free_path(
+            records_path.with_name(f"{records_path.name}.corrupt-{_stamp(set_aside)}")
+        )
+        records_path.replace(aside)
+    return empty
 
 
 def _write_records(records_path: Path, records: dict[str, Any]) -> None:
@@ -922,3 +1022,54 @@ def _content_hashes(directory: Path) -> dict[str, str]:
 def _destination_token(destination: Path) -> str:
     """Return a stable identifier so different mod directories cannot collide in state."""
     return hashlib.sha256(str(destination.resolve()).encode("utf-8")).hexdigest()[:12]
+
+
+# Around an install another process runs (an update's staged companion), which
+# can be cut off half way: kept so the mod folder ends complete or as it was.
+
+
+@dataclass(frozen=True)
+class BridgeSnapshot:
+    destination: Path
+    copy: Path | None  # None: there was no bridge folder (or it is a link, never touched)
+    hashes: dict[str, str]
+
+
+def snapshot_bridge(mods_dir: Path) -> BridgeSnapshot:
+    destination = mods_dir / BRIDGE_DIR_NAME
+    if _is_link(destination) or not destination.is_dir():
+        return BridgeSnapshot(destination, None, {})
+    backups = default_state_dir() / "battlemap-mcp" / "backups" / _destination_token(destination)
+    backups.mkdir(parents=True, exist_ok=True)
+    copy = Path(tempfile.mkdtemp(prefix="before-update-", dir=backups)) / BRIDGE_DIR_NAME
+    hashes = _file_hashes(destination)
+    copytree(destination, copy)
+    if _file_hashes(copy) != hashes:
+        rmtree(copy.parent, ignore_errors=True)
+        raise OSError("the copy of the current mod did not match it")
+    return BridgeSnapshot(destination, copy, hashes)
+
+
+def put_back(snapshot: BridgeSnapshot) -> str:
+    """After an install that failed or was cut off: "unchanged", "restored" or "damaged"."""
+    destination = snapshot.destination
+    if _is_link(destination):
+        return "unchanged"
+    if snapshot.copy is None:
+        # There was none: a partial new bridge would break Dungeondraft's next start.
+        if destination.exists():
+            rmtree(destination, ignore_errors=True)
+        return "damaged" if destination.exists() else "unchanged"
+    if destination.is_dir() and _file_hashes(destination) == snapshot.hashes:
+        return "unchanged"
+    # Only what changed is rewritten: a full rmtree failed on protected Windows files.
+    _restore_changed(snapshot.copy, destination)
+    for extra in sorted(destination.rglob("*"), reverse=True):
+        if str(extra.relative_to(destination)) not in snapshot.hashes and extra.is_file():
+            extra.unlink()
+    return "restored" if _file_hashes(destination) == snapshot.hashes else "damaged"
+
+
+def discard_snapshot(snapshot: BridgeSnapshot) -> None:
+    if snapshot.copy is not None:
+        rmtree(snapshot.copy.parent, ignore_errors=True)

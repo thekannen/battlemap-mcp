@@ -8,16 +8,7 @@ fitting colour.
 
 from __future__ import annotations
 
-import pytest
-
 from battlemap_mcp import server
-
-
-@pytest.mark.parametrize("tool", [server.place_object, server.place_objects])
-def test_docstring_names_the_default_as_a_fallback(tool):
-    doc = tool.__doc__ or ""
-    assert "#6b3834" in doc
-    assert "if nothing fits better" in doc
 
 
 def test_place_object_sends_no_colour_unasked(monkeypatch):

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import base64
 import hashlib
 import json
 import os
@@ -42,8 +44,8 @@ OS_METADATA = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".AppleDouble"
 # allowlist still rejects everything else, which is what guards against a
 # stray log or key sitting in the payload directory.
 # The panel icon used to be generated INTO this folder at runtime and was
-# tolerated here; since #176 it is a real, shipped file drawn by
-# tools/make_icon.py, and the bridge only reads it.
+# tolerated here; now it is a real, shipped file drawn by
+# the icon generator, and the bridge only reads it.
 MOD_ARTIFACTS: frozenset[str] = frozenset()
 MOD_ROOT = "battlemap-mcp-bridge"
 SERVER_FILES = (
@@ -57,8 +59,10 @@ SERVER_FILES = (
     "cli.py",
     "client_config.py",
     "colors.py",
+    "companion_update.py",
     "errors.py",
     "floorplan.py",
+    "geometry.py",
     "handshake.py",
     "image_import.py",
     "pack_contents.py",
@@ -68,13 +72,17 @@ SERVER_FILES = (
     "mapfile.py",
     "placement.py",
     "preflight.py",
+    "safe_fetch.py",
     "scene.py",
     "server.py",
     "shared_walls.py",
+    "signed_manifest.py",
+    "skill_updates.py",
     "skills.py",
     "snapping.py",
     "state_paths.py",
     "timing.py",
+    "update_staging.py",
     "updates.py",
     "user_settings.py",
     "uvtt.py",
@@ -82,6 +90,7 @@ SERVER_FILES = (
 )
 SKILL_FILES = (
     "skill-index.json",
+    "skills-sequence.json",
     "_shared/build-loop.md",
     "_shared/review-rubric.md",
     "_shared/style-bible.md",
@@ -99,6 +108,8 @@ SKILL_FILES = (
         )
     ),
 )
+# Beside pyproject.toml: the package index page and the license texts.
+PACKAGE_TEXTS = ("README.md", "LICENSE", "NOTICE.md")
 VERSION_RE = r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
 
 
@@ -160,6 +171,26 @@ def check_versions(root, tag=None):
     return version
 
 
+def _set_top_level_version(text, version, name):
+    """Rewrite the top-level "version" value only, keeping the file's layout.
+
+    A nested "version" (a dependency, a schema entry) can come first in the
+    text, so each occurrence is tried in turn and kept only when the parsed
+    result differs from the original in the top-level version alone.
+    """
+    expected = json.loads(text)
+    if "version" not in expected:
+        return text
+    expected["version"] = version
+    for match in re.finditer(r'("version"\s*:\s*")[^"]+', text):
+        candidate = (
+            text[: match.start()] + match.group(1) + version + text[match.end() :]
+        )
+        if json.loads(candidate) == expected:
+            return candidate
+    raise ValueError(f"Cannot find the top-level version string in {name}")
+
+
 def set_version(root, version):
     if not re.fullmatch(VERSION_RE, version):
         raise ValueError("Invalid version")
@@ -177,11 +208,7 @@ def set_version(root, version):
                 r'__version__ = "[^"]+"', f'__version__ = "{version}"', original
             )
         else:
-            updated = re.sub(
-                r'("version"\s*:\s*")[^"]+',
-                lambda m: m.group(1) + version,
-                original,
-            )
+            updated = _set_top_level_version(original, version, name)
         if name == ".claude-plugin/plugin.json":
             updated = re.sub(
                 r'("mcpServers"\s*:\s*")[^"]+',
@@ -195,7 +222,11 @@ def set_version(root, version):
         for plugin in data.get("plugins", []):
             if "version" in plugin:
                 plugin["version"] = version
-        market.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        market.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
     check_versions(root)
 
 
@@ -234,6 +265,37 @@ def require_lf(base, names):
             )
 
 
+def sdist_files():
+    """Everything the source archive may hold, as paths inside it."""
+    payload = "battlemap_mcp/bridge_payload/" + MOD_ROOT
+    return {
+        "PKG-INFO",
+        "pyproject.toml",
+        "hatch_build.py",
+        *PACKAGE_TEXTS,
+        *(f"battlemap_mcp/{name}" for name in SERVER_FILES),
+        *(f"{payload}/{name}" for name in MOD_FILES),
+        *(f"battlemap_mcp/skills_payload/{name}" for name in SKILL_FILES),
+    }
+
+
+def sdist_members(archive):
+    """The paths inside a source archive, without its top folder."""
+    with tarfile.open(archive) as tar:
+        return {m.name.split("/", 1)[1] for m in tar.getmembers() if not m.isdir()}
+
+
+def check_sdist(archive):
+    """The source archive is published, so it holds exactly sdist_files()."""
+    names = sdist_members(archive)
+    expected = sdist_files()
+    if names != expected:
+        raise ValueError(
+            f"{archive.name} has unexpected {sorted(names - expected)} "
+            f"or lacks {sorted(expected - names)}"
+        )
+
+
 def build_mod(root, out, version):
     base = root / "mod" / MOD_ROOT
     validate_tree(base, MOD_FILES, MOD_ARTIFACTS)
@@ -246,28 +308,90 @@ def build_mod(root, out, version):
     return archive
 
 
-# The MCP SDK a frozen companion ships, exactly. pyproject allows any 2.x, and
-# a release used to take whatever was newest on the day it was built: 1.1.0
+# The MCP SDK a frozen companion ships, exactly. pyproject allows any 2.2.x,
+# and a release used to take whatever was newest on the day it was built: 1.1.0
 # shipped mcp 2.2.0, and a build on 2026-10-05 picked up 2.3.0 unannounced.
 # A new SDK can change what a client sees on connect (see handshake.py for
 # the cold-start failure the 2026-07-28 protocol era brought), so raise this
 # deliberately, and only after a cold-start test in a real client.
 MCP_SDK_PINS = ("mcp==2.2.0", "mcp-types==2.2.0")
+# The companion's whole runtime closure, with hashes. Its header says how to
+# regenerate it. It also holds cryptography below 49 on Intel macOS only: mcp
+# pulls it in through pyjwt[crypto], and it stopped publishing Intel macOS
+# wheels at 49.0.0. Building it from source there links the wrong OpenSSL, and
+# the frozen companion cannot import it.
+CONSTRAINTS = "packaging/constraints.txt"
 
 
-def dependency_pins(system=None, machine=None):
-    """Extra pins for the companion's runtime dependencies on this build host.
+def runtime_install_args(root, wheel, work):
+    """pip arguments that install the built wheel and its locked dependencies.
 
-    cryptography (via mcp -> pyjwt[crypto]) stopped publishing Intel macOS
-    wheels at 49.0.0. Building it from source there links the wrong OpenSSL and
-    the frozen companion cannot import it, so Intel Macs stay on 48.x.
+    A hash anywhere puts pip in hash-checking mode, where every requirement
+    needs one, so the wheel built a moment ago is listed with its own.
+    MCP_SDK_PINS repeats the constraints on purpose: a build whose two pins
+    disagree stops here. --force-reinstall hash-checks even a package the
+    build tools already brought in, and --only-binary refuses a source
+    archive, whose own build requirements nothing pins.
     """
-    system = system or platform.system()
-    machine = (machine or platform.machine()).lower()
-    pins = list(MCP_SDK_PINS)
-    if system == "Darwin" and machine in ("x86_64", "amd64"):
-        pins.append("cryptography>=48,<49")
-    return pins
+    requirement = work / "companion-requirement.txt"
+    digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    requirement.write_text(
+        f"{wheel.as_uri()} --hash=sha256:{digest}\n", encoding="utf-8"
+    )
+    return [
+        "install",
+        "--require-hashes",
+        "--only-binary=:all:",
+        "--force-reinstall",
+        "-c",
+        root / CONSTRAINTS,
+        "-r",
+        requirement,
+        *MCP_SDK_PINS,
+    ]
+
+
+def version_constraints(root):
+    """The constraints file without its hashes, for installs that add dev tools.
+
+    pip cannot hash-check those: an editable install and unlisted tools have
+    no hash. They still get the versions a release ships.
+    """
+    lines = (root / CONSTRAINTS).read_text(encoding="utf-8").splitlines()
+    return "".join(
+        line.removesuffix("\\").rstrip() + "\n"
+        for line in lines
+        if line and not line[0].isspace() and not line.startswith("#")
+    )
+
+
+# The build tools' closure, with hashes, resolved from build-requirements.txt.
+BUILD_CONSTRAINTS = "packaging/build-constraints.txt"
+
+
+def build_tool_install_args(root):
+    """pip arguments that install the build tools and all they pull in."""
+    return [
+        "install",
+        "--require-hashes",
+        "--only-binary=:all:",
+        "-r",
+        root / BUILD_CONSTRAINTS,
+    ]
+
+
+def locked_requirement(root, name):
+    """One package's pin and hashes from BUILD_CONSTRAINTS, as requirement text."""
+    entry = []
+    for line in (root / BUILD_CONSTRAINTS).read_text(encoding="utf-8").splitlines():
+        hashed = bool(entry) and line.lstrip().startswith("--hash=")
+        if hashed or line.startswith(f"{name}=="):
+            entry.append(line)
+        elif entry:
+            break
+    if not entry:
+        raise ValueError(f"{name} is not locked in {BUILD_CONSTRAINTS}")
+    return "\n".join(entry) + "\n"
 
 
 def run(*args, **kwargs):
@@ -288,27 +412,29 @@ STOCK_WINDOWS_BOOTLOADER = (
 )
 
 
-def compile_windows_bootloader(root, python):
+def compile_windows_bootloader(root, python, work):
     """Reinstall the pinned PyInstaller from source with a freshly built bootloader.
 
-    Needs a C compiler; GitHub's Windows runners have MSVC.
+    Needs a C compiler; GitHub's Windows runners have MSVC. The source archive
+    is hash-checked like every other build tool, and builds with the locked
+    setuptools already installed: an isolated build environment would fetch
+    unpinned, unhashed ones.
     """
-    requirements = (root / "packaging/build-requirements.txt").read_text()
-    (pin,) = (
-        line.strip()
-        for line in requirements.splitlines()
-        if line.strip().lower().startswith("pyinstaller==")
-    )
+    requirement = work / "pyinstaller-requirement.txt"
+    requirement.write_text(locked_requirement(root, "pyinstaller"), encoding="utf-8")
     run(
         python,
         "-m",
         "pip",
         "install",
+        "--require-hashes",
         "--force-reinstall",
         "--no-deps",
         "--no-binary",
         "pyinstaller",
-        pin,
+        "--no-build-isolation",
+        "-r",
+        requirement,
         env={**os.environ, "PYINSTALLER_COMPILE_BOOTLOADER": "1"},
     )
     package = subprocess.run(
@@ -557,6 +683,46 @@ def sign_bundle(bundle, identity):
     return len(nested) + 1
 
 
+def write_inventory(bundle):
+    """Record every shipped file's hash, as the bundle will be published."""
+    inventory = {
+        p.relative_to(bundle).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(bundle.rglob("*"))
+        if p.is_file() and not p.is_symlink() and p.name != "INVENTORY.json"
+    }
+    (bundle / "INVENTORY.json").write_text(
+        json.dumps(inventory, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def seal_bundle(bundle, out, identity=None, notary_profile=None):
+    """Sign (with an identity), inventory, then notarize (with a profile).
+
+    Signing rewrites every Mach-O, so an inventory taken earlier lists hashes
+    no shipped file has. Every bundle goes through here, signed or not."""
+    if identity:
+        signed = sign_bundle(bundle, identity)
+        print(f"{bundle.name}: signed {signed} Mach-O file(s) with {identity!r}")
+    write_inventory(bundle)
+    if notary_profile:
+        submission = notarize_bundle(bundle, out, notary_profile)
+        submission.unlink(missing_ok=True)
+        print(f"{bundle.name}: notarization accepted")
+
+
+def _anonymous(info):
+    # Archive members name no account: a local build would otherwise carry
+    # the builder's user name and uid in every header.
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    return info
+
+
+def write_tarball(archive, bundle):
+    with tarfile.open(archive, "w:gz", dereference=False) as tar:
+        tar.add(bundle, arcname=bundle.name, filter=_anonymous)
+
+
 def notarize_bundle(bundle, out, profile):
     """Submit the signed bundle and wait for Apple's verdict.
 
@@ -632,7 +798,7 @@ def smoke(executable, via=None):
         version = subprocess.check_output(
             [*command, "--version"], cwd=scratch, env=env, text=True, timeout=30
         )
-        if version.strip() != f"battlemap-mcp {check_versions(ROOT)}":
+        if version.splitlines()[:1] != [f"battlemap-mcp {check_versions(ROOT)}"]:
             raise ValueError(f"Unexpected frozen version: {version}")
         invalid = subprocess.run(
             [*command, "invalid-release-smoke-command"],
@@ -755,6 +921,179 @@ def write_shortcuts(bundle, system):
             path.chmod(0o755)
 
 
+# The .deb: the Linux companion laid out for apt (docs/releases.md). The
+# package installs the same folder the tarball holds under /opt and links it
+# onto PATH. It has no maintainer scripts, and nothing in it touches a home
+# folder: each user still runs `install` and `setup`.
+DEB_PACKAGE = "battlemap-mcp"
+# The only package built: there is no Linux ARM release.
+DEB_ARCH = "amd64"
+# The time every packaged file carries, unless SOURCE_DATE_EPOCH says another.
+DEB_TIMESTAMP = 1790000000
+# Beside the installed executable; the update notice looks for it (updates.py).
+DEB_MARKER = "DEB-PACKAGE"
+# A noreply address: the field is required, and the package is public.
+DEB_MAINTAINER = "thekannen <thekannen@users.noreply.github.com>"
+DEB_NOTICES = ("NOTICE.md", "PYTHON-LICENSE.txt", "DEPENDENCIES.json")
+
+
+def deb_name(version):
+    return f"{DEB_PACKAGE}_{version}_{DEB_ARCH}.deb"
+
+
+def deb_control(version, installed_kib, libc):
+    """The control file. The frozen companion needs the build host's glibc or
+    newer, which is why releases are built on the oldest Ubuntu runner."""
+    return (
+        f"Package: {DEB_PACKAGE}\n"
+        f"Version: {version}\n"
+        f"Architecture: {DEB_ARCH}\n"
+        f"Maintainer: {DEB_MAINTAINER}\n"
+        f"Installed-Size: {installed_kib}\n"
+        f"Depends: libc6 (>= {libc}), zlib1g\n"
+        "Section: utils\n"
+        "Priority: optional\n"
+        "Homepage: https://github.com/thekannen/battlemap-mcp\n"
+        "Description: MCP server connecting AI assistants to Dungeondraft\n"
+        " Lets an AI assistant build and refine the map open in a running\n"
+        " Dungeondraft. Self-contained: no Python needed. Dungeondraft itself is\n"
+        " not included.\n"
+        " .\n"
+        " Installing this package changes nothing in anyone's home folder. Each\n"
+        " user then runs, with Dungeondraft closed:\n"
+        f"  {DEB_PACKAGE} install\n"
+        f"  {DEB_PACKAGE} setup --client claude-code\n"
+        " (or codex, or opencode), enables Battlemap MCP Bridge in Dungeondraft, opens a map\n"
+        " and checks the connection with:\n"
+        f"  {DEB_PACKAGE} doctor --live --brief\n"
+    )
+
+
+def stage_deb(bundle, root, version, libc, timestamp):
+    """Lay out the package tree for dpkg-deb from a finished companion folder.
+
+    Modes and times are set here, so neither the builder's umask nor the
+    checkout's file times reach the package.
+    """
+    companion = root / "opt" / DEB_PACKAGE
+    shutil.copytree(bundle, companion, symlinks=True)
+    (companion / DEB_MARKER).write_text(
+        "Installed from the .deb; apt upgrades and removes this folder.\n",
+        encoding="utf-8",
+    )
+    write_inventory(companion)
+    link = root / "usr/bin" / DEB_PACKAGE
+    link.parent.mkdir(parents=True)
+    # Absolute, as Debian policy has it for links between top-level folders.
+    link.symlink_to(f"/opt/{DEB_PACKAGE}/{DEB_PACKAGE}")
+    doc = root / "usr/share/doc" / DEB_PACKAGE
+    doc.mkdir(parents=True)
+    shutil.copy2(bundle / "LICENSE", doc / "copyright")
+    for name in DEB_NOTICES:
+        shutil.copy2(bundle / name, doc / name)
+    shutil.copytree(bundle / "THIRD_PARTY_NOTICES", doc / "THIRD_PARTY_NOTICES")
+    installed_kib = sum(
+        -(-p.lstat().st_size // 1024)
+        for p in root.rglob("*")
+        if p.is_symlink() or p.is_file()
+    )
+    control = root / "DEBIAN/control"
+    control.parent.mkdir()
+    control.write_text(
+        deb_control(version, installed_kib, libc),
+        encoding="utf-8",
+        newline="\n",
+    )
+    for path in (root, *root.rglob("*")):
+        if not path.is_symlink():
+            executable = path.is_dir() or path.stat().st_mode & 0o111
+            path.chmod(0o755 if executable else 0o644)
+        os.utime(path, (timestamp, timestamp), follow_symlinks=False)
+
+
+def build_deb(bundle, out, version, arch):
+    """Package a Linux companion, or say why not and return None."""
+    if platform.system() != "Linux" or arch != "x64":
+        print(
+            "Skipping the .deb: it is built only on Linux, from the 64-bit Intel/AMD "
+            "companion."
+        )
+        return None
+    if shutil.which("dpkg-deb") is None:
+        print("Skipping the .deb: dpkg-deb is not installed on this computer.")
+        return None
+    # With no argument this reports the build host's own glibc.
+    library, libc = platform.libc_ver()
+    if library != "glibc" or not libc:
+        raise ValueError("the .deb states a glibc version; this build host has none")
+    # A fixed time, so one companion folder always packs to the same bytes.
+    timestamp = int(os.environ.get("SOURCE_DATE_EPOCH") or DEB_TIMESTAMP)
+    out.mkdir(parents=True, exist_ok=True)
+    target = out / deb_name(version)
+    with tempfile.TemporaryDirectory(prefix="dd-mcp-deb-") as temporary:
+        tree = Path(temporary) / "root"
+        stage_deb(bundle, tree, version, libc, timestamp)
+        # xz: every supported dpkg reads it, and so does Python's tarfile.
+        run(
+            "dpkg-deb",
+            "--root-owner-group",
+            "-Zxz",
+            "--build",
+            tree,
+            target,
+            env={**os.environ, "SOURCE_DATE_EPOCH": str(timestamp)},
+        )
+    return target
+
+
+def check_deb_tree(root):
+    """An extracted package places only these. Returns the executable."""
+    places = (
+        ("opt", DEB_PACKAGE),
+        ("usr", "bin", DEB_PACKAGE),
+        ("usr", "share", "doc", DEB_PACKAGE),
+    )
+    for path in root.rglob("*"):
+        if path.is_dir() and not path.is_symlink():
+            continue
+        parts = path.relative_to(root).parts
+        if not any(parts[: len(place)] == place for place in places):
+            raise ValueError(
+                f"the .deb places an unexpected file: {path.relative_to(root).as_posix()}"
+            )
+    link = root / "usr/bin" / DEB_PACKAGE
+    wanted_target = f"/opt/{DEB_PACKAGE}/{DEB_PACKAGE}"
+    if not link.is_symlink() or os.readlink(link) != wanted_target:
+        raise ValueError(f"usr/bin/{DEB_PACKAGE} must link to {wanted_target}")
+    doc = root / "usr/share/doc" / DEB_PACKAGE
+    for name in ("copyright", *DEB_NOTICES):
+        if not (doc / name).is_file():
+            raise ValueError(f"the .deb lacks usr/share/doc/{DEB_PACKAGE}/{name}")
+    if not (doc / "THIRD_PARTY_NOTICES").is_dir():
+        raise ValueError("the .deb lacks the third-party notices")
+    executable = root / "opt" / DEB_PACKAGE / DEB_PACKAGE
+    if not executable.is_file():
+        raise ValueError("the .deb lacks the companion executable")
+    return executable
+
+
+def smoke_deb(deb):
+    """Extract a .deb into a scratch root, without installing it, and smoke
+    the companion inside. The /usr/bin link is checked, not followed: it
+    names the installed path."""
+    if shutil.which("dpkg-deb") is None:
+        raise ValueError("checking a .deb needs dpkg-deb; run this on Linux")
+    deb = deb.resolve()
+    with tempfile.TemporaryDirectory(prefix="dd-mcp-deb-smoke-") as temporary:
+        scratch = Path(temporary)
+        run("dpkg-deb", "-e", deb, scratch / "control")
+        scripts = sorted(p.name for p in (scratch / "control").iterdir())
+        if scripts != ["control"]:
+            raise ValueError(f"the .deb may carry only a control file, not {scripts}")
+        run("dpkg-deb", "-x", deb, scratch / "root")
+        smoke(check_deb_tree(scratch / "root"))
+
+
 def build(
     root,
     out,
@@ -779,6 +1118,7 @@ def build(
                 "unsigned bundle always comes back Invalid"
             )
     version = check_versions(root, tag)
+    check_release_inputs(root, tagged=tag is not None)
     windows = companion and os.name == "nt"
     # Read the pin before a multi-minute build, so a stale one fails first.
     launcher = load_launcher_pin(root) if windows else None
@@ -803,7 +1143,7 @@ def build(
             if path.is_symlink():
                 raise ValueError(f"Symlink source: {path}")
             shutil.copy2(path, package / path.name)
-        for name in ("pyproject.toml", "hatch_build.py"):
+        for name in ("pyproject.toml", "hatch_build.py", *PACKAGE_TEXTS):
             shutil.copy2(root / "server" / name, stage / "server" / name)
         ignore_metadata = shutil.ignore_patterns(*OS_METADATA)
         shutil.copytree(root / "mod", stage / "mod", ignore=ignore_metadata)
@@ -813,29 +1153,19 @@ def build(
         python = environment / (
             "Scripts/python.exe" if os.name == "nt" else "bin/python"
         )
-        run(
-            python,
-            "-m",
-            "pip",
-            "install",
-            "-r",
-            root / "packaging/build-requirements.txt",
-        )
+        run(python, "-m", "pip", *build_tool_install_args(root))
         if windows:
-            compile_windows_bootloader(root, python)
-        run(
-            python,
-            "-m",
-            "build",
-            "--no-isolation",
-            "--wheel",
-            "--outdir",
-            out,
-            stage / "server",
-        )
-        wheel = out / f"battlemap_mcp-{version.replace('-', '_')}-py3-none-any.whl"
-        if not wheel.exists():
-            raise ValueError(f"Expected wheel missing: {wheel.name}")
+            compile_windows_bootloader(root, python, work)
+        # With neither --sdist nor --wheel, build makes the source archive and
+        # then the wheel from it, which proves the archive is complete.
+        run(python, "-m", "build", "--no-isolation", "--outdir", out, stage / "server")
+        stem = f"battlemap_mcp-{version.replace('-', '_')}"
+        wheel = out / f"{stem}-py3-none-any.whl"
+        sdist = out / f"{stem}.tar.gz"
+        for built in (wheel, sdist):
+            if not built.exists():
+                raise ValueError(f"Expected package missing: {built.name}")
+        check_sdist(sdist)
         with zipfile.ZipFile(wheel) as zipped:
             prefix = f"battlemap_mcp/bridge_payload/{MOD_ROOT}/"
             payload_names = {
@@ -851,19 +1181,9 @@ def build(
                     != (root / "mod" / MOD_ROOT / name).read_bytes()
                 ):
                     raise ValueError(f"Wheel bridge payload mismatch: {name}")
-        artifacts.append(wheel)
+        artifacts += [wheel, sdist]
         if companion:
-            # A missing cryptography wheel must fail here, not compile a
-            # library the frozen companion cannot load.
-            run(
-                python,
-                "-m",
-                "pip",
-                "install",
-                "--only-binary=cryptography",
-                wheel,
-                *dependency_pins(),
-            )
+            run(python, "-m", "pip", *runtime_install_args(root, wheel, work))
             # Python 3.11 venvs include setuptools. PyInstaller then bundles its
             # pkg_resources runtime hook, which fails to import in the frozen
             # companion; nothing at runtime needs setuptools.
@@ -938,26 +1258,12 @@ def build(
             # Preserve distribution-provided legal notices and record resolved versions.
             collector = root / "packaging/collect_notices.py"
             run(python, collector, bundle)
-            inventory = {
-                p.relative_to(bundle).as_posix(): hashlib.sha256(
-                    p.read_bytes()
-                ).hexdigest()
-                for p in bundle.rglob("*")
-                if p.is_file() and not p.is_symlink()
-            }
-            (bundle / "INVENTORY.json").write_text(
-                json.dumps(inventory, indent=2) + "\n"
-            )
             smoke(
                 bundle / ("battlemap-mcp.exe" if os.name == "nt" else "battlemap-mcp")
             )
             validate_companion_links(bundle)
-            if sign_identity and notary_profile:
-                signed = sign_bundle(bundle, sign_identity)
-                print(f"signed {signed} Mach-O file(s) with {sign_identity!r}")
-                submission = notarize_bundle(bundle, out, notary_profile)
-                submission.unlink(missing_ok=True)
-                print("notarization accepted")
+            # The two flags were checked as a pair above.
+            seal_bundle(bundle, out, sign_identity, notary_profile)
             system = {"Windows": "windows", "Darwin": "macos", "Linux": "linux"}[
                 platform.system()
             ]
@@ -981,9 +1287,12 @@ def build(
                 )
             else:
                 archive = Path(str(stem) + ".tar.gz")
-                with tarfile.open(archive, "w:gz", dereference=False) as tar:
-                    tar.add(bundle, arcname=bundle.name)
+                write_tarball(archive, bundle)
                 artifacts.append(archive)
+            deb = build_deb(bundle, out, version, arch)
+            if deb is not None:
+                smoke_deb(deb)
+                artifacts.append(deb)
     (out / "SHA256SUMS").write_text(
         "".join(
             f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
@@ -995,11 +1304,11 @@ def build(
 
 
 # MCP bundle (.mcpb): one file that is both a Claude Desktop extension and the
-# MCP server of the Claude Code plugin (#23). It carries every platform's
+# MCP server of the Claude Code plugin. It carries every platform's
 # companion, because a plugin names ONE bundle URL and Desktop's
 # platform_overrides are keyed by OS, not architecture.
 #
-# Measured in the 2026-09-25 spike: Claude Code's extraction turns symlinks
+# Measured on 2026-09-25: Claude Code's extraction turns symlinks
 # into small text files holding the target, which left PyInstaller's
 # bootloader unable to load Python; replacing them with real files broke the
 # macOS code signature ("code signature invalid"); re-signing that layout with
@@ -1197,13 +1506,12 @@ def build_mcpb(
             tree = server_dir / name
             _extract_companion(archive, tree)
             _replace_symlinks(tree, drop_frameworks=name.startswith("macos"))
+            # The inventory is rewritten either way: copied links are files
+            # now, and re-signing changes every Mach-O.
             if name.startswith("macos"):
-                signed = sign_bundle(tree, sign_identity)
-                print(f"{name}: re-signed {signed} Mach-O file(s)")
-                if notary_profile:
-                    submission = notarize_bundle(tree, work, notary_profile)
-                    submission.unlink(missing_ok=True)
-                    print(f"{name}: notarization accepted")
+                seal_bundle(tree, work, sign_identity, notary_profile)
+            else:
+                seal_bundle(tree, work)
         launcher = server_dir / "launch.sh"
         launcher.write_text(MCPB_LAUNCHER, encoding="utf-8", newline="\n")
         launcher.chmod(0o755)
@@ -1232,7 +1540,8 @@ def build_mcpb(
 
 
 def root_icon():
-    icon = ROOT / "mod" / MOD_ROOT / "icons/mcp_bridge.png"
+    """The bundle's icon: the brand avatar from the icon generator."""
+    icon = ROOT / "packaging/icon.png"
     if not icon.is_file():
         raise ValueError(f"bundle icon missing: {icon}")
     return icon
@@ -1270,6 +1579,381 @@ def smoke_mcpb(bundle_path):
                 smoke(executable, via=["/bin/sh", root / "server/launch.sh"])
                 return
         print("bundle carries no companion for this computer; not started")
+
+
+# Signed updates: what the companion and the owner's signing step need.
+#
+# A tagged build ships the trusted public keys its companions verify every
+# later download with, so it must carry two (the signing key and its offline
+# backup): with one, losing that key strands every user on this version.
+SIGNED_MANIFEST_SOURCE = "server/battlemap_mcp/signed_manifest.py"
+MIN_TRUSTED_KEYS = 2
+TOOL_SURFACE = "docs/tool-surface.json"
+SKILLS_SEQUENCE = "skills-sequence.json"
+SIGNED_OUTPUTS = frozenset({"release-manifest.json", "release-manifest.json.sig"})
+# The package the companion is, under its exported name too.
+ROOT_PACKAGE = "battlemap_mcp"
+
+
+def trusted_keys(root):
+    """`signed_manifest.TRUSTED_KEYS`, read without importing the package."""
+    tree = ast.parse((root / SIGNED_MANIFEST_SOURCE).read_text(encoding="utf-8"))
+    for node in tree.body:
+        target = (
+            getattr(node, "target", None)
+            or (getattr(node, "targets", None) or [None])[0]
+        )
+        if getattr(target, "id", None) == "TRUSTED_KEYS" and node.value is not None:
+            return tuple(ast.literal_eval(node.value))
+    raise ValueError(f"TRUSTED_KEYS not found in {SIGNED_MANIFEST_SOURCE}")
+
+
+def check_release_keys(root):
+    """Refuse a tagged build without two distinct, well-formed ed25519 public keys."""
+    keys = trusted_keys(root)
+    if len(keys) < MIN_TRUSTED_KEYS:
+        raise ValueError(
+            f"signed_manifest.TRUSTED_KEYS holds {len(keys)} key(s); a tagged build "
+            f"needs at least {MIN_TRUSTED_KEYS} (the signing key and its backup). "
+            "See docs/releases.md, 'Signed updates'."
+        )
+    for key in keys:
+        try:
+            raw = base64.b64decode(key, validate=True)
+        except ValueError:
+            raw = b""
+        if len(raw) != 32:
+            raise ValueError(f"TRUSTED_KEYS entry is not a base64 32-byte key: {key!r}")
+        if len(set(raw)) == 1:
+            raise ValueError(f"TRUSTED_KEYS entry is a placeholder pattern: {key!r}")
+        problem = ed25519_public_key_problem(raw)
+        if problem:
+            raise ValueError(
+                f"TRUSTED_KEYS entry is not a usable ed25519 key ({problem}): {key!r}"
+            )
+    if len(set(keys)) != len(keys):
+        raise ValueError("TRUSTED_KEYS lists the same key twice")
+    for path in sorted((root / "server" / "tests").rglob("*")):
+        if path.is_file() and path.suffix in {".py", ".json", ".txt", ".pem", ".pub"}:
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for key in keys:
+                if key in text:
+                    raise ValueError(
+                        f"TRUSTED_KEYS holds a test key, from {path.name}: {key!r}"
+                    )
+    return keys
+
+
+# Ed25519 (RFC 8032 section 5.1.3) without a dependency: release.py runs before
+# cryptography is installed. Checks a public key decodes to a curve point of
+# large order, so a mistyped or placeholder key cannot reach a release.
+_P = 2**255 - 19
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+
+
+def _edwards_add(first, second):
+    (x1, y1), (x2, y2) = first, second
+    t = _D * x1 * x2 * y1 * y2 % _P
+    x3 = (x1 * y2 + y1 * x2) * pow(1 + t, _P - 2, _P) % _P
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, _P - 2, _P) % _P
+    return x3, y3
+
+
+def ed25519_public_key_problem(raw):
+    """Why 32 bytes are not a usable ed25519 public key, or None."""
+    value = int.from_bytes(raw, "little")
+    sign, y = value >> 255, value & ((1 << 255) - 1)
+    if y >= _P:
+        return "not canonical"
+    square = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(square, (_P + 3) // 8, _P)
+    if (x * x - square) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if (x * x - square) % _P:
+        return "not on the curve"
+    if x == 0 and sign:
+        return "not canonical"
+    if x % 2 != sign:
+        x = _P - x
+    point = (x, y)
+    for _ in range(3):
+        point = _edwards_add(point, point)
+    if point == (0, 1):
+        return "small order"
+    return None
+
+
+def bridge_protocol(root):
+    """The bridge protocol this release speaks: its manifests' minimum_protocol."""
+    text = (root / "server/battlemap_mcp/bridge_client.py").read_text(encoding="utf-8")
+    return int(re.search(r"^PROTOCOL_VERSION = (\d+)$", text, re.MULTILINE)[1])
+
+
+def packed_skills_sequence(root):
+    """The skills sequence a build packs; downloaded sets must be above it."""
+    path = root / "skills" / SKILLS_SEQUENCE
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"skills/{SKILLS_SEQUENCE} is unreadable: {error}") from None
+    sequence = value.get("sequence") if isinstance(value, dict) else None
+    if (
+        set(value) != {"sequence"}
+        or type(sequence) is not int
+        or not 1 <= sequence <= 2**53
+    ):
+        raise ValueError(f'skills/{SKILLS_SEQUENCE} must be {{"sequence": N}}, N >= 1')
+    return sequence
+
+
+def tool_surface(root):
+    """Every tool a released companion registers, with its argument names."""
+    value = json.loads((root / TOOL_SURFACE).read_text(encoding="utf-8"))
+    return {name: set(arguments) for name, arguments in value["tools"].items()}
+
+
+# How skills name tools. Every call, `name(...)`, must be a tool (or one of
+# NON_TOOL_CALLS), with every top-level `argument=` one of its arguments; the
+# scan matches parentheses, so a nested `dict(a=1)` neither hides nor adds an
+# argument. A backticked word that looks like a tool (its first word is a
+# tool's verb, as in `plac_object`, or it is one or two edits from a tool
+# name, as in `pingg`) must be one, unless NON_TOOL_WORDS lists it. Any word
+# that names a tool exactly, in backticks or in prose, is recorded as a use.
+_SKILL_CALL = re.compile(r"\b([a-z][a-z0-9_]*)\(")
+_SKILL_ARGUMENT = re.compile(r"\s*([a-z_][a-z0-9_]*)\s*=(?!=)")
+_SKILL_NAME = re.compile(r"`([a-z][a-z0-9_]*)`")
+_SKILL_WORD = re.compile(r"(?<![\w.])([a-z][a-z0-9_]*)(?![\w(])")
+_SKILL_LINK = re.compile(r"\]\(([^)#\s]+\.md)\)")
+_CLOSERS = {"(": ")", "[": "]", "{": "}"}
+# Calls skills may write that are not tools: none yet.
+NON_TOOL_CALLS: frozenset[str] = frozenset()
+# Backticked words that look like tools but are fields of a tool's result.
+NON_TOOL_WORDS = frozenset({"checkpoint_warning", "save_warning"})
+
+
+def _top_level_arguments(text, start):
+    """The `name=` arguments of the call whose `(` is at `start`, and its end."""
+    depth, quote, segment, segments = 0, None, [], []
+    for index in range(start, len(text)):
+        char = text[index]
+        if quote:
+            quote = None if char == quote else quote
+        elif char in "'\"":
+            quote = char
+        elif char in _CLOSERS:
+            depth += 1
+            if depth == 1:
+                continue
+        elif char in _CLOSERS.values():
+            depth -= 1
+            if depth == 0:
+                segments.append("".join(segment))
+                names = [
+                    m[1] for part in segments if (m := _SKILL_ARGUMENT.match(part))
+                ]
+                return names, index
+        elif char == "," and depth == 1:
+            segments.append("".join(segment))
+            segment = []
+            continue
+        segment.append(char)
+    return [], len(text)  # unbalanced: no arguments can be read
+
+
+def _edits(first, second):
+    previous = list(range(len(second) + 1))
+    for i, a in enumerate(first, 1):
+        current = [i]
+        for j, b in enumerate(second, 1):
+            current.append(
+                min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a != b))
+            )
+        previous = current
+    return previous[-1]
+
+
+def _looks_like_a_tool(word, surface):
+    if "_" in word and word.split("_")[0] in {name.split("_")[0] for name in surface}:
+        return True
+    limit = 1 if len(word) < 6 else 2
+    return len(word) >= 4 and any(
+        abs(len(word) - len(name)) <= limit and _edits(word, name) <= limit
+        for name in surface
+    )
+
+
+def skill_uses(text, surface):
+    """The tools and arguments `text` uses, and every name it uses that does not exist."""
+    uses, problems = {}, []
+    for match in _SKILL_CALL.finditer(text):
+        name = match[1]
+        arguments, _ = _top_level_arguments(text, match.end() - 1)
+        if name not in surface:
+            if name not in NON_TOOL_CALLS:
+                problems.append(f"{name}() is not a tool")
+            continue
+        found = uses.setdefault(name, set())
+        for argument in arguments:
+            if argument in surface[name]:
+                found.add(argument)
+            else:
+                problems.append(f"{name}({argument}=) is not an argument of {name}")
+    for name in _SKILL_NAME.findall(text):
+        if name in surface:
+            uses.setdefault(name, set())
+        elif name not in NON_TOOL_WORDS and _looks_like_a_tool(name, surface):
+            problems.append(f"`{name}` looks like a tool but is not one")
+    for name in _SKILL_WORD.findall(text):
+        if name in surface:
+            uses.setdefault(name, set())
+    return uses, problems
+
+
+def skills_index_with_uses(skills_root, surface):
+    """The skill index with each entry's `uses` generated from its text.
+
+    A skill's text is its SKILL.md and the shared files it links, so a tool
+    named only in a shared reference still counts for every skill reading it.
+    Raises when any skill names a tool or argument the surface lacks.
+    """
+    index = json.loads((skills_root / "skill-index.json").read_text(encoding="utf-8"))
+    problems = []
+    for entry in index["skills"]:
+        key = f"{entry['name']}/SKILL.md"
+        text = (skills_root / key).read_text(encoding="utf-8")
+        texts = {key: text}
+        for target in _SKILL_LINK.findall(text):
+            linked = (skills_root / entry["name"] / target).resolve()
+            if linked.parent.name == "_shared" and linked.is_file():
+                texts[f"_shared/{linked.name}"] = linked.read_text(encoding="utf-8")
+        uses = {}
+        for path, body in texts.items():
+            found, wrong = skill_uses(body, surface)
+            problems += [f"{path}: {problem}" for problem in wrong]
+            for name, arguments in found.items():
+                uses.setdefault(name, set()).update(arguments)
+        entry["uses"] = {name: sorted(uses[name]) for name in sorted(uses)}
+    if problems:
+        raise ValueError(
+            "skills name tools or arguments that do not exist:\n  "
+            + "\n  ".join(sorted(set(problems)))
+        )
+    return index
+
+
+def write_skills_set(root, out):
+    """The skill set published to the rolling `skills` release, ready to sign.
+
+    The index carries generated `uses`; the packed sequence file stays out of
+    it (a downloaded set holds only the index, SKILL.md files and _shared).
+    """
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(f"{out} is not empty")
+    skills_root = root / "skills"
+    index = skills_index_with_uses(skills_root, tool_surface(root))
+    names = [
+        name
+        for name in SKILL_FILES
+        if name not in {"skill-index.json", SKILLS_SEQUENCE}
+    ]
+    for name in names:
+        target = out / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(skills_root / name, target)
+    (out / "skill-index.json").write_text(
+        json.dumps(index, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+    return sorted(names + ["skill-index.json"])
+
+
+def check_release_inputs(root, tagged):
+    """What the companion's signed updates need from a build, checked before it.
+
+    The skills sequence and every skill's uses always; the two trusted keys
+    only for a tagged build.
+    """
+    if tagged:
+        check_release_keys(root)
+    packed_skills_sequence(root)
+    skills_index_with_uses(root / "skills", tool_surface(root))
+
+
+def verify_signed(directory, version):
+    """Verify a release's signed manifest and every file beside it, as a companion would.
+
+    Imports the companion's own verifier (it needs cryptography) and the
+    trusted public keys built into this checkout; no private key is involved.
+    Returns the manifest's SHA-256, for a later step to check it got the
+    same manifest.
+    """
+    sys.path.insert(0, str(ROOT / "server"))
+    package = __import__(ROOT_PACKAGE, fromlist=["signed_manifest"])
+    signed_manifest = package.signed_manifest
+    raw = (directory / "release-manifest.json").read_bytes()
+    signature = (directory / "release-manifest.json.sig").read_bytes()
+    try:
+        manifest = signed_manifest.verify(raw, signature, kind="release")
+    except signed_manifest.NotVerified as error:
+        raise ValueError(f"release manifest not verified: {error}") from None
+    if manifest.version != version:
+        raise ValueError(f"the manifest is for {manifest.version}, not {version}")
+    for path in sorted(directory.iterdir()):
+        if path.name in SIGNED_OUTPUTS:
+            continue
+        entry = manifest.file(path.name)
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if entry is None or entry.size != path.stat().st_size or entry.sha256 != digest:
+            raise ValueError(f"{path.name} is not the file the signed manifest lists")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def release_asset_names(version):
+    """Every file of a release, as the owner downloads it from the draft to sign."""
+    names = {
+        f"battlemap-mcp-mod-{version}.zip",
+        f"battlemap_mcp-{version}-py3-none-any.whl",
+        f"battlemap_mcp-{version}.tar.gz",
+        deb_name(version),
+        mcpb_name(version),
+        "SHA256SUMS",
+    }
+    for target in MCPB_PLATFORMS:
+        extension = "zip" if target.startswith("windows") else "tar.gz"
+        names.add(f"battlemap-mcp-companion-{version}-{target}.{extension}")
+    return names
+
+
+def check_manifest_inputs(directory, version):
+    """Check a downloaded draft before signing: every asset, nothing else, sums agree.
+
+    Returns (name, size, sha256) for each file the release manifest will list.
+    """
+    present = {p.name for p in directory.iterdir() if not p.name.startswith(".")}
+    expected = release_asset_names(version)
+    missing = sorted(expected - present)
+    extra = sorted(present - expected - SIGNED_OUTPUTS)
+    if missing or extra:
+        raise ValueError(f"release files differ: missing {missing}, unexpected {extra}")
+    listed = {}
+    for line in (directory / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        digest, _, name = line.partition("  ")
+        listed[name] = digest
+    if set(listed) != expected - {"SHA256SUMS"}:
+        raise ValueError(
+            f"SHA256SUMS lists {sorted(listed)}, not every other release file"
+        )
+    entries = []
+    for name in sorted(expected):
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError(f"not a regular file: {name}")
+        with path.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if name in listed and listed[name] != digest:
+            raise ValueError(f"{name} does not match SHA256SUMS")
+        entries.append((name, path.stat().st_size, digest))
+    return entries
 
 
 def main():
@@ -1319,6 +2003,10 @@ def main():
         type=Path,
         help="Windows: keep the freshly built launcher and its hash here.",
     )
+    locked = commands.add_parser(
+        "version-constraints", help="write the runtime constraints without hashes"
+    )
+    locked.add_argument("--out", type=Path, required=True)
     verify = commands.add_parser("smoke")
     verify.add_argument("executable", type=Path)
     bundle = commands.add_parser(
@@ -1335,14 +2023,55 @@ def main():
         action="store_true",
         help="local test bundle only; never publish one",
     )
+    skills = commands.add_parser(
+        "skills-set",
+        help="write the skill set for the rolling skills release, ready to sign",
+    )
+    skills.add_argument("--out", type=Path, required=True)
+    inputs = commands.add_parser(
+        "manifest-inputs", help="check a downloaded release before signing its manifest"
+    )
+    inputs.add_argument("directory", type=Path)
+    inputs.add_argument("--tag", required=True)
+    signed = commands.add_parser(
+        "verify-signed",
+        help="verify a downloaded release's signed manifest and files with the built-in keys",
+    )
+    signed.add_argument("directory", type=Path)
+    signed.add_argument("--tag", required=True)
     args = parser.parse_args()
-    if args.command == "check":
+    if args.command == "verify-signed":
+        version = check_versions(ROOT, args.tag)
+        print(f"manifest={verify_signed(args.directory, version)}")
+    elif args.command == "check":
         print(check_versions(ROOT, args.tag))
+        check_release_inputs(ROOT, tagged=args.tag is not None)
+    elif args.command == "skills-set":
+        for name in write_skills_set(ROOT, args.out):
+            print(name)
+        index = json.loads((args.out / "skill-index.json").read_text(encoding="utf-8"))
+        print(f"sequence (skills/{SKILLS_SEQUENCE}): {packed_skills_sequence(ROOT)}")
+        # The set needs no newer bridge than its most demanding skill.
+        print(
+            f"minimum protocol: {max(e['minimum_protocol'] for e in index['skills'])}"
+        )
+    elif args.command == "manifest-inputs":
+        version = check_versions(ROOT, args.tag)
+        for name, size, digest in check_manifest_inputs(args.directory, version):
+            print(f"{digest}  {size:>12}  {name}")
+        print(f"version {version}, minimum protocol {bridge_protocol(ROOT)}")
     elif args.command == "set-version":
         set_version(ROOT, args.version)
+    elif args.command == "version-constraints":
+        args.out.write_text(version_constraints(ROOT), encoding="utf-8")
     elif args.command == "smoke":
-        smoke(args.executable)
+        if args.executable.suffix == ".deb":
+            smoke_deb(args.executable)
+        else:
+            smoke(args.executable)
     elif args.command == "mcpb":
+        if args.tag is not None:
+            check_release_keys(ROOT)
         print(
             build_mcpb(
                 args.companions,

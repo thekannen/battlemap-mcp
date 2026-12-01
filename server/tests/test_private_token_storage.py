@@ -236,10 +236,14 @@ def test_macos_removes_explicit_public_read_acl(tmp_path):
     token = storage(tmp_path)
     token.write_text("old-synthetic")
     for path in (token.parent, token):
-        subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(path)], check=True)
+        subprocess.run(
+            ["/bin/chmod", "+a", "everyone allow read", str(path)], check=True, timeout=60
+        )
     assert harden(token, reset=True) == 0
     for path in (token.parent, token):
-        result = subprocess.run(["/bin/ls", "-lde", str(path)], capture_output=True, text=True)
+        result = subprocess.run(
+            ["/bin/ls", "-lde", str(path)], capture_output=True, text=True, timeout=60
+        )
         assert "everyone" not in result.stdout
     assert token.stat().st_mode & 0o777 == 0o600
     assert token.parent.stat().st_mode & 0o777 == 0o700
@@ -296,10 +300,12 @@ def test_macos_preserves_ancestor_and_dungeondraft_acls(tmp_path):
     config.write_text("synthetic configuration")
     protected = [root, dd, config]
     for path in protected:
-        subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(path)], check=True)
+        subprocess.run(
+            ["/bin/chmod", "+a", "everyone allow read", str(path)], check=True, timeout=60
+        )
 
     def permissions(path):
-        acl = subprocess.check_output(["/bin/ls", "-lde", str(path)], text=True)
+        acl = subprocess.check_output(["/bin/ls", "-lde", str(path)], text=True, timeout=60)
         return path.stat().st_mode, path.stat().st_uid, acl.splitlines()[1:]
 
     before = [permissions(path) for path in protected]
@@ -410,8 +416,7 @@ def test_windows_removes_permissive_inheritance(tmp_path):
     token = storage(tmp_path)
     icacls = str(Path(os.environ["SystemRoot"]) / "System32/icacls.exe")
     result = subprocess.run(
-        [icacls, str(token.parent), "/grant", "*S-1-1-0:(OI)(CI)F"],
-        capture_output=True,
+        [icacls, str(token.parent), "/grant", "*S-1-1-0:(OI)(CI)F"], capture_output=True, timeout=60
     )
     assert result.returncode == 0, "could not prepare synthetic permissive inheritance"
     token.write_text("old-synthetic")

@@ -86,3 +86,24 @@ def test_bridge_resolves_platform_state_in_actual_engine(tmp_path, platform, env
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"STATE={tmp_path.as_posix()}/{suffix}".encode() in result.stdout
     assert not (tmp_path / suffix).exists()  # Resolving must not create state.
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes; Windows inherits the user's ACL")
+def test_folders_the_companion_creates_for_its_state_are_private(tmp_path):
+    from battlemap_mcp import signed_manifest
+
+    existing = tmp_path / "existing"
+    existing.mkdir(mode=0o755)
+    existing.chmod(0o755)
+    state = existing / "state" / "battlemap-mcp"
+    previous = os.umask(0o022)
+    try:
+        with signed_manifest.exclusive_lock(state / "skills-cache" / ".fetch.lock", wait=0):
+            pass
+        signed_manifest.atomic_write(state / "signed-floor.json", b"{}\n")
+    finally:
+        os.umask(previous)
+    for folder in (existing / "state", state, state / "skills-cache"):
+        assert folder.stat().st_mode & 0o777 == 0o700, folder
+    # Only what it made: a folder that was already there keeps its mode.
+    assert existing.stat().st_mode & 0o777 == 0o755

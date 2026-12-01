@@ -57,10 +57,11 @@ scale, the time of day and its light, the focal event, whether a structure is
 a building, a ruin or a cavern.
 
 **Say which way you went.** State either the questions you are asking or, in
-one line, that the brief settles everything and why. A session given a brief
-written to need two or three questions asked none and went straight to
-building (#86) — a rule that is never visibly exercised is indistinguishable
-from a rule that is not there, both to the user and to the next review.
+one line, that the brief settles everything and why. A brief that leaves two
+or three such decisions open needs those questions asked, not skipped on the
+way to building — and a rule that is never visibly exercised is
+indistinguishable from a rule that is not there, both to the user and to
+anyone reviewing the build.
 
 Put those to the user directly, as one round of at most five questions with
 concrete options, and then build. Scale it to the brief: a detailed brief needs
@@ -227,11 +228,10 @@ same silent way. Read `kind` and `snap_distance` on every portal you place.
 
 **A roof hides the room it covers — check under it before you call a building
 done.** `add_roof` takes a RIDGE line and a width, not the building's outline,
-so the roof it produces can easily be larger than the walls beneath it. One map
-finished with a roof overhanging its inn on two sides, hiding the wall line,
-and a second roof covering a furnished coach house completely; the reviewer's
-first two words for it were "buildings overlap", though no wall overlapped
-anything.
+so the roof it produces can easily be larger than the walls beneath it. A roof
+that overhangs its building on two sides hides the wall line, and one that
+spills over a neighbouring furnished room covers it completely; at a glance
+the map reads as buildings overlapping, though no wall overlaps anything.
 
 Compare them rather than eyeballing: `get_element` on a roof returns its
 `points`, `width` and `roof_type`, and on a wall its `points`. If the roof
@@ -274,10 +274,10 @@ ALL THREE of:
 
 A rising counter alone is not proof. Dungeondraft autosaves on its own, into
 `user://backups/...`, and an autosave satisfies both `in_flight: false` and a
-higher `saves_seen` without writing the file you asked for. One build watched
-that counter reach 17, reported "16 confirmed writes" to the user, and had
-never saved the map at all: `map_file` was still unset and ninety-one objects
-existed only in memory (#81).
+higher `saves_seen` without writing the file you asked for. The counter can
+climb well into double figures while `map_file` is still unset and every
+object exists only in memory, so never report a count of saves to the user as
+confirmed writes.
 
 **Save with an explicit `filename` the first time.** A map that has never been
 saved has no path to save over. If `map_file` is still empty late in a build,
@@ -285,9 +285,9 @@ stop and say so rather than continuing to report checkpoints.
 
 If `save_map` reports that Dungeondraft did not start
 a save, or an edit comes back carrying a `save_warning`, stop building and tell
-the user. One build ran for twenty minutes past a save that had crashed inside
-Dungeondraft, into a map that could no longer be written, and the finished
-tavern existed only in memory. Work after an unconfirmed checkpoint is at risk;
+the user. After a save that crashed inside Dungeondraft the map may no longer
+be writable at all, so everything built afterwards exists only in memory,
+however long the build goes on. Work after an unconfirmed checkpoint is at risk;
 work after a wedged one cannot be kept.
 
 ## 4. Assign region emphasis and purpose
@@ -410,8 +410,8 @@ the broad build passes do.
 
 **An object that carries its meaning through its neighbours needs them in the
 same pass.** A bar counter with no stools, no bottles and no back shelf reads
-at map zoom as a plank lying on the floor — which is exactly how a reviewer
-described one (#87). A forge without tools, a market stall without goods, an
+at map zoom as a plank lying on the floor. A forge without tools, a market
+stall without goods, an
 altar without candles all fail the same way: the asset is right and the thing
 is not legible. Place the supporting props with the anchor, not in a later
 pass, and look at the cluster in a screenshot before moving on.
@@ -467,10 +467,10 @@ its `explained` list as well as `unexplained`: it names the asset it credited
 for each light, so a wrong match shows up too.
 
 **Quote what the validators returned; never summarise them as "clean".** A
-verdict is `ok: true` or it is not. One build told the user that connectivity,
-placement and lighting "were all checked with the map's validation tools and
-came back clean" while `validate_scene` was returning `ok: false` with a light
-nothing could be emitting (#82). An `ok: false` from any validator blocks
+verdict is `ok: true` or it is not. Never tell the user that connectivity,
+placement or lighting "came back clean" while a validator returns `ok: false`
+— a light nothing could be emitting is still a finding. An `ok: false` from
+any validator blocks
 calling the map finished: fix the finding, or state it plainly as a known
 defect in the summary. If you judge a finding to be a false positive — the
 light matcher works on asset NAMES and can be wrong — say that you judged it

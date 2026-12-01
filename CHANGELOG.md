@@ -4,6 +4,184 @@ What changed in each release, written for the people using it. Versions cover
 the companion, the Dungeondraft mod and the map-making skills together; the
 wire protocol between them is versioned separately and is currently 25.
 
+## 1.5.0 — 2026-12-01
+
+**Know where it came from.** `--version`, Check connection (`doctor`), the
+bridge's panel in Dungeondraft's Settings and the mod's description now name
+the official project on GitHub, github.com/thekannen/battlemap-mcp, so you
+can check that your copy points to the real releases.
+
+**The new Knownframe mark.** The Windows program and the bridge's entry in
+Dungeondraft's Settings now carry the refreshed Knownframe logo: square
+ends, the new charcoal and orange. The Windows program is a new build of
+its small launcher to carry it, checked with antivirus scanners before
+release like the last one.
+
+**Update in one step.** Ask your assistant to update, or run `battlemap-mcp
+update`. It shows you a preview first (the companion refuses to download a
+version it has not previewed), and your answer and your AI app's approval of
+the step decide; then it downloads the new version, checks it against the
+release's signed list of files, and sets it up beside the one you have.
+Nothing running is replaced: the new version starts with your next chat, and
+its Dungeondraft mod loads the next time you restart Dungeondraft. If the new
+version does not finish starting three times, the one you had comes back by
+itself. Anything that does not match its signature is refused and nothing
+changes. This is for the downloaded companion; Python installs, the `.deb`,
+the Claude Code plugin and the Claude Desktop extension update as before, and
+you are told how. It works from 1.5.0 on, so get 1.5.0 itself the way you
+updated before. The Battlemap MCP Bridge panel in Dungeondraft's Settings now shows when
+an update is available; the mod itself never downloads anything.
+
+**Map-making procedures improve between releases.** Once a day the companion
+can fetch an improved set of map-making procedures, signed the same way, and
+uses it only when it has every tool those procedures rely on. Your assistant
+is told which copy it is using. Turning off **Check for updates** in the
+panel stops the update check, updates through your assistant and these
+downloads together; `battlemap-mcp update`, typed by you in a terminal,
+still checks once. `BATTLEMAP_MCP_UPDATE_CHECK=0` stops all of it, the
+typed command included. The privacy page says exactly what is fetched.
+
+**Search for a theme.** With Moulk's Theme Search mod (1.0) loaded, your
+assistant can ask for "kitchen" or "tavern" and get the objects whose names
+belong to that theme, without guessing the words itself.
+
+**Better Terrain Tool layers stay put.** With Moulk's Better Terrain Tool
+(1.1) loaded, trimming the map's left or top edge now moves its painted layers
+with everything else, and a save made right after a change keeps the
+latest layers.
+
+**A warning before a pack's first load.** The first time Dungeondraft loads
+an asset pack, it makes small preview pictures for every image, and that step
+can crash it (seen on Windows, macOS and Linux). Until those pictures exist,
+your assistant tells you which packs are missing them. When it copies a map to
+add packs, the map is saved first, so nothing is lost: if Dungeondraft closes,
+start it again and reopen the map. Pictures already made are kept, so another
+try gets further.
+
+**Numbers Dungeondraft cannot keep are refused.** A size, position, angle or
+id too large or too small for Dungeondraft to store used to be saved wrongly,
+sometimes as a value that stopped the map from opening again. Your assistant
+is now told the largest value allowed instead.
+
+**Install it with uv or pip.** The server is now on PyPI as
+battlemap-mcp: `uvx battlemap-mcp` runs it, and `uv tool install
+battlemap-mcp`, `pipx` or `pip` install it. They need uv or Python 3.11 or
+newer, and upgrade it with their own upgrade commands. This installs the
+server; the Dungeondraft mod comes inside the package, and `install` (or your
+assistant) still copies it into your mods folder. When a newer release is out,
+the notice tells you which command to run. The download for people without
+Python works as before.
+
+**A .deb for Debian and Ubuntu.** Each release now has a package for 64-bit
+Intel/AMD Linux: `sudo apt install ./battlemap-mcp_1.5.0_amd64.deb`. It
+installs the program with its licence notices, and `sudo apt remove` takes
+them out again. It changes nothing in your home folder, so you still run
+`battlemap-mcp install` for the mod and `battlemap-mcp setup` for your
+AI app, and check with `battlemap-mcp doctor --live --brief`. It doesn't
+update itself: the update notice links the next `.deb`. It has not been tried
+with the editor on a native Linux desktop yet.
+
+**Your work is safer.**
+- Your assistant can no longer open another map over unsaved changes it made.
+  It is refused until you save, or agree to lose them (`discard_unsaved`), and
+  it can check how many edits are unsaved. Changes you make by hand aren't
+  counted, so save before you ask. Only `.dungeondraft_map` files are opened.
+  If Dungeondraft declines to start a save under a new name, the map keeps its
+  old file name.
+- Undo and redo are more honest. A door in a wall, undone and redone, is now
+  really in the saved map again. A step whose items you already deleted in
+  Dungeondraft is reported as skipped. Edits that can't be undone say so.
+  Terrain can't be undone after a resize, and deleting a level or generating
+  a dungeon clears the history. `rollback_checkpoint` brings back the map as
+  the checkpoint saw it. Selecting things or switching tools and layers no
+  longer throws away what you can redo.
+- When two assistants change the same item at the same moment (undo, redo,
+  delete, move, edit, copy, select, merge walls, or set its shadow or door),
+  the second is now asked to try again. Before, an item
+  could end up missing from the map, or on it with no way to address it.
+- The bridge's settings and your chosen save folder now survive a crash or
+  force-quit while they are being written.
+- If you open another map in Dungeondraft while your assistant is partway
+  through a job that takes several steps (building a room, arranging
+  furniture, cropping, exporting or importing a VTT file, or preparing a copy
+  with asset packs), it now stops instead of editing or copying the wrong map.
+  A save it is waiting on no longer hangs for a minute, and opening a map is
+  one request quicker.
+- On macOS and Linux (checked under WSL2), text with emoji in it, such as a 😀
+  label, no longer makes your assistant's request fail as if the connection
+  were not trusted. **On Windows it still does:** a request with an emoji is
+  refused and nothing runs, even though the message says the command may have
+  run. Dungeondraft on Windows doesn't keep emoji in labels either: one in a
+  map file loaded as a space. Leave emoji out on Windows.
+- A text label holding unusual invisible characters no longer makes the reply
+  that reads it fail, or stops your assistant from reading the map file or
+  preparing a copy with asset packs.
+- A light or object holding an impossible number, such as an endlessly bright
+  light or a scale too large to store, no longer makes every read of it fail.
+  That value now reads as empty (`null`), and everything else in the reply
+  comes back as normal.
+- A forced `repair_terrain` on a map with four terrain slots no longer crashes
+  Dungeondraft (seen on Windows). It now tells your assistant that it blanked
+  the terrain and that it needs repainting. It doesn't bring old paint back.
+- Moving a wall now lasts after reopening the map (it moves by its centre,
+  doors included). Changes that would not have been saved, such as moving a
+  door out of its wall or rotating a wall on its own, are now refused.
+  Duplicating works on objects only; duplicating a wall used to drop a stray
+  object in the map's corner. A coloured object asked to go underneath now
+  does, and moving the view along only one axis now works.
+- A mistyped wall, light or cave texture, an unknown prefab set, or a prefab
+  needing an asset pack your map lacks is now refused, instead of quietly
+  using something else or placing art that would vanish on reopening. A
+  prefab's packs are checked before anything is placed, because placing a
+  piece from a pack the map hasn't loaded could crash Dungeondraft.
+  Coordinates, sizes, layers and text sizes that make no sense are refused
+  too, as is a floor pattern that would draw nothing.
+- Material brush sizes above 6 are now refused. Dungeondraft can't paint
+  them: nothing appeared, though the edit was reported as done. Paint a wider
+  patch with more points instead.
+- Copying a map to add asset packs now changes only its pack list, so line
+  endings and special characters stay as they were. It also works on drives
+  without hard links. If you ask for the copy to replace the open map, the
+  refusal now says plainly what this tool does: it saves the open map to its
+  own file first, then writes the copy under a new name.
+- If cropping a map or importing a VTT file stops partway, you are told what
+  was done and what is left. An import too big to undo in one go (more than
+  1,000 undo steps) is refused, with advice to import it in parts. After a
+  timeout, your assistant is told to check before trying again.
+- Slow edits get more than the usual 5 seconds. Filling a region gets 30, and
+  painting terrain, scattering and rolling back a checkpoint get 10. Resizing
+  or cropping a map and generating a dungeon get longer the bigger the map: at
+  least 90 and 70 seconds, about 3 and 2 minutes at 128×128 tiles, and about
+  7 and 5 minutes at 200×200 (a size the Unofficial Patch allows). Saving gets
+  longer on a big map too, about half a minute at 128×128 and 80 seconds at
+  200×200, because Better Terrain Tool's layers can make a save slow.
+
+**VTT export and pictures.** `export_dd2vtt` writes only `.dd2vtt` or `.uvtt`
+files, into a folder that already exists, whole or not at all, and it refuses
+rather than leaving walls or lights out. It also works on drives without hard
+links. Screenshots no longer push your exports out of the kept pictures. A
+screenshot of a chosen area now shows all of it instead of sometimes cutting
+off the edges.
+
+**Faster and sturdier.** Long painted paths are several times faster, and very
+long or huge path and cave strokes are refused up front. Filling a many-sided
+region is much faster too, with a limit of 2,000 points per shape. Crashes and
+errors are fixed around deleting levels, generating dungeons, deeply nested
+requests and large or damaged pack, map and picture files. The map checks no
+longer mistake ground in the extra terrain slots, or rooms against the map
+edge, for problems, and furniture arranged along a doubled wall keeps its
+doorway clear. Asset pack search still works while Dungeondraft is running an
+older bridge. The companion ships a newer image library with security fixes,
+and reads pictures inside VTT files only if they are PNG, WebP or JPEG.
+
+**Installing and connecting.** The installer refuses a linked bridge folder
+and folders that aren't mods folders, and a damaged record of past installs no
+longer stops it. A bad port setting no longer stops the assistant's server
+from starting; you now get a message naming the setting. Check connection now
+honours `DD_BRIDGE_PORT` and `DD_BRIDGE_HOST`, as the assistant's server does.
+A chat still running an older version of the server is now told not to replace
+a newer Dungeondraft mod.
+
 ## 1.4.3 — 2026-11-15
 
 Faithful rebuilds from Universal VTT files, the map-making procedures in the

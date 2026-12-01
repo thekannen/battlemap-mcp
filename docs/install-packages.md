@@ -10,6 +10,8 @@ Installation guides moved to knownframe.com:
 
 [knownframe.com/battlemap-mcp/docs/linux](https://knownframe.com/battlemap-mcp/docs/linux/)
 
+For the Debian and Ubuntu package, see [the README](../README.md#debian-and-ubuntu-package).
+
 ## Client help
 
 [knownframe.com/battlemap-mcp/docs/other-clients](https://knownframe.com/battlemap-mcp/docs/other-clients/)

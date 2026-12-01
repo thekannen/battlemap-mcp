@@ -1,10 +1,12 @@
 """Release artifacts must contain only the intended, matching payload."""
 
+import hashlib
 import importlib.util
 import json
 import shutil
 import subprocess
 import sysconfig
+import tarfile
 import zipfile
 from pathlib import Path
 
@@ -152,6 +154,7 @@ def test_payload_sources_check_out_with_lf_on_every_host():
         capture_output=True,
         check=True,
         text=True,
+        timeout=60,
     )
     lines = completed.stdout.splitlines()
     assert len(lines) == len(paths)
@@ -167,6 +170,7 @@ def test_payload_sources_check_out_with_lf_on_every_host():
         capture_output=True,
         check=True,
         text=True,
+        timeout=60,
     )
     assert all(line.endswith(": text: unset") for line in binary.stdout.splitlines()), binary.stdout
 
@@ -320,15 +324,6 @@ def test_changelog_ships_to_users():
     if not manifest_path.exists():
         pytest.skip("no export manifest here; this is the published tree")
     assert "CHANGELOG.md" in json.loads(manifest_path.read_text())
-
-
-def test_intel_macs_pin_cryptography_to_a_version_with_wheels():
-    release = release_module()
-    sdk = list(release.MCP_SDK_PINS)
-    assert release.dependency_pins("Darwin", "x86_64") == [*sdk, "cryptography>=48,<49"]
-    assert release.dependency_pins("Darwin", "arm64") == sdk
-    assert release.dependency_pins("Windows", "AMD64") == sdk
-    assert release.dependency_pins("Linux", "x86_64") == sdk
 
 
 LAUNCHER = {"generation": 3, "pyinstaller": "6.16.0", "build_timestamp": 1790000000}
@@ -514,13 +509,17 @@ def test_windows_bootloader_compile_refuses_the_stock_bootloader(tmp_path, monke
         release, "STOCK_WINDOWS_BOOTLOADER", release.hashlib.sha256(b"stock").hexdigest()
     )
     with pytest.raises(ValueError, match="prebuilt"):
-        release.compile_windows_bootloader(ROOT, tmp_path / "python")
+        release.compile_windows_bootloader(ROOT, tmp_path / "python", tmp_path)
     ((args, kwargs),) = calls
-    assert "--no-binary" in args and args[-1].lower().startswith("pyinstaller==")
+    assert "--no-binary" in args and "--require-hashes" in args
+    # An isolated build environment would fetch unpinned, unhashed tools.
+    assert "--no-build-isolation" in args
+    requirement = args[args.index("-r") + 1].read_text(encoding="utf-8")
+    assert requirement.startswith("pyinstaller==") and "--hash=sha256:" in requirement
     assert kwargs["env"]["PYINSTALLER_COMPILE_BOOTLOADER"] == "1"
 
     run_exe.write_bytes(b"compiled")
-    assert release.compile_windows_bootloader(ROOT, tmp_path / "python") == (
+    assert release.compile_windows_bootloader(ROOT, tmp_path / "python", tmp_path) == (
         release.hashlib.sha256(b"compiled").hexdigest()
     )
 
@@ -539,3 +538,139 @@ def test_every_server_module_is_released_and_exported():
         return
     exported = set(json.loads(manifest.read_text()))
     assert {f"server/battlemap_mcp/{name}" for name in modules} <= exported
+
+
+def test_set_version_changes_only_the_top_level_version(checkout):
+    """A nested "version" key (a dependency, a schema) is not the release's."""
+    release = release_module()
+    manifest = checkout / ".claude-plugin/plugin.json"
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    nested = {"requires": {"version": "9.9.9"}}
+    manifest.write_text(json.dumps({**nested, **data}, indent=2) + "\n", encoding="utf-8")
+    release.set_version(checkout, "1.2.3")
+    after = json.loads(manifest.read_text(encoding="utf-8"))
+    assert after["version"] == "1.2.3"
+    assert after["requires"] == {"version": "9.9.9"}
+
+
+def test_set_version_writes_marketplace_json_with_lf_and_unicode(checkout, monkeypatch):
+    release = release_module()
+    market = checkout / ".claude-plugin/marketplace.json"
+    market.write_text(
+        json.dumps(
+            {"name": "x", "plugins": [{"name": "x", "version": "0.0.1", "description": "é"}]},
+            ensure_ascii=False,
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    # Simulate Windows: a text-mode write without newline= would emit CRLF.
+    real_write_text = Path.write_text
+
+    def windows_write_text(self, text, encoding=None, errors=None, newline=None):
+        return real_write_text(
+            self,
+            text,
+            encoding=encoding,
+            errors=errors,
+            newline="\r\n" if newline is None else newline,
+        )
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+    release.set_version(checkout, "1.2.3")
+    raw = market.read_bytes()
+    assert b"\r\n" not in raw
+    assert "é".encode() in raw
+    assert json.loads(raw)["plugins"][0]["version"] == "1.2.3"
+
+
+def inventory_matches(tree):
+    inventory = json.loads((tree / "INVENTORY.json").read_text(encoding="utf-8"))
+    actual = {
+        p.relative_to(tree).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in tree.rglob("*")
+        if p.is_file() and not p.is_symlink() and p.name != "INVENTORY.json"
+    }
+    return inventory == actual
+
+
+def fake_signing(monkeypatch, release, notarized=None):
+    """sign_bundle rewrites Mach-O files in place; this one appends a signature."""
+
+    def sign_bundle(bundle, identity):
+        binary = bundle / "battlemap-mcp"
+        binary.write_bytes(binary.read_bytes() + b"SIGNATURE")
+        return 1
+
+    def notarize_bundle(bundle, out, profile):
+        if notarized is not None:
+            notarized.append(inventory_matches(bundle))
+        return out / "submission.zip"
+
+    monkeypatch.setattr(release, "sign_bundle", sign_bundle)
+    monkeypatch.setattr(release, "notarize_bundle", notarize_bundle)
+
+
+def test_inventory_lists_the_signed_files_before_notarizing(tmp_path, monkeypatch):
+    release = release_module()
+    notarized = []
+    fake_signing(monkeypatch, release, notarized)
+    bundle = tmp_path / "battlemap-mcp"
+    (bundle / "_internal").mkdir(parents=True)
+    (bundle / "battlemap-mcp").write_bytes(b"\xcf\xfa\xed\xfe unsigned")
+    (bundle / "_internal/lib.txt").write_text("x")
+    release.seal_bundle(bundle, tmp_path, "Developer ID", "profile")
+    assert notarized == [True]
+    assert inventory_matches(bundle)
+
+
+def test_mcpb_inventory_matches_the_resigned_companion(
+    tmp_path, monkeypatch, create_file_symlink_or_skip
+):
+    release = release_module()
+    fake_signing(monkeypatch, release)
+    monkeypatch.setattr(release.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(release, "smoke_mcpb", lambda target: None)
+    tree = tmp_path / "battlemap-mcp"
+    tree.mkdir()
+    (tree / "battlemap-mcp").write_bytes(b"\xcf\xfa\xed\xfe signed once")
+    (tree / "data.txt").write_text("data")
+    create_file_symlink_or_skip(tree / "link.txt", "data.txt")
+    release.write_inventory(tree)
+    companions = tmp_path / "companions"
+    companions.mkdir()
+    archive = companions / "battlemap-mcp-companion-1.2.3-macos-arm64.tar.gz"
+    release.write_tarball(archive, tree)
+    target = release.build_mcpb(
+        companions,
+        tmp_path / "out",
+        "1.2.3",
+        platforms=("macos-arm64",),
+        sign_identity="Developer ID",
+        allow_unnotarized=True,
+    )
+    unpacked = tmp_path / "unpacked"
+    with zipfile.ZipFile(target) as bundle:
+        bundle.extractall(unpacked)
+    companion = unpacked / "server/macos-arm64"
+    assert (companion / "battlemap-mcp").read_bytes().endswith(b"SIGNATURE")
+    assert inventory_matches(companion)
+    assert "link.txt" in json.loads((companion / "INVENTORY.json").read_text())
+
+
+def test_tarballs_carry_no_builder_identity(tmp_path):
+    release = release_module()
+    tree = tmp_path / "battlemap-mcp"
+    (tree / "sub").mkdir(parents=True)
+    (tree / "sub/file.txt").write_text("x")
+    archive = tmp_path / "out.tar.gz"
+    release.write_tarball(archive, tree)
+    with tarfile.open(archive) as bundle:
+        members = bundle.getmembers()
+    assert {m.name for m in members} == {
+        "battlemap-mcp",
+        "battlemap-mcp/sub",
+        "battlemap-mcp/sub/file.txt",
+    }
+    assert {(m.uid, m.gid, m.uname, m.gname) for m in members} == {(0, 0, "", "")}

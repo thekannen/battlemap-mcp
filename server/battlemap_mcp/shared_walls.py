@@ -8,26 +8,20 @@ of the boundary are left out and the rest is drawn as open runs.
 
 from __future__ import annotations
 
-import itertools
 import math
 
+from .geometry import wall_segments
+
 Point = tuple[float, float]
-Segment = tuple[Point, Point]
+Edge = tuple[Point, Point]
 
 
-def segments_of(walls: list[dict]) -> list[Segment]:
+def segments_of(walls: list[dict]) -> list[Edge]:
     """Segments of list_elements walls (with points); a loop adds its closing edge."""
-    out: list[Segment] = []
-    for wall in walls:
-        pts = [(float(p[0]), float(p[1])) for p in wall.get("points") or []]
-        pairs = list(itertools.pairwise(pts))
-        if wall.get("loop") and len(pts) > 2:
-            pairs.append((pts[-1], pts[0]))
-        out.extend(pairs)
-    return out
+    return [((s.x0, s.y0), (s.x1, s.y1)) for s, _ in wall_segments(walls)]
 
 
-def _covered(a: Point, b: Point, existing: list[Segment], tol: float) -> list[tuple[float, float]]:
+def _covered(a: Point, b: Point, existing: list[Edge], tol: float) -> list[tuple[float, float]]:
     """Merged (start, end) distances along a->b that collinear segments cover."""
     length = math.dist(a, b)
     if length <= tol:
@@ -63,7 +57,7 @@ def _at(a: Point, b: Point, t: float, length: float) -> Point:
 
 
 def split_boundary(
-    points: list[list[float]], existing: list[Segment], tol: float = 1.0
+    points: list[list[float]], existing: list[Edge], tol: float = 1.0
 ) -> tuple[list[list[list[float]]], list[list[list[float]]]]:
     """Split a closed room boundary into open wall runs around already-walled parts.
 
@@ -72,7 +66,7 @@ def split_boundary(
     """
     poly = [(float(p[0]), float(p[1])) for p in points]
     n = len(poly)
-    shared: list[Segment] = []
+    shared: list[Edge] = []
     # Uncovered pieces in boundary order: (start, end, starts at a corner, ends at a corner).
     pieces: list[tuple[Point, Point, bool, bool]] = []
     for i in range(n):

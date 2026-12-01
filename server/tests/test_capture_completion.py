@@ -253,5 +253,28 @@ def test_starting_the_server_does_not_load_pillow():
     import sys
 
     probe = "import sys, battlemap_mcp.server; print('PIL' in sys.modules)"
-    loaded = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True)
+    loaded = subprocess.run(
+        [sys.executable, "-c", probe], capture_output=True, text=True, timeout=60
+    )
     assert loaded.stdout.strip() == "False", loaded.stderr
+
+
+def test_the_pixel_limit_covers_the_largest_render_the_bridge_allows():
+    """The bridge exports up to 16384 px a side; Pillow refused past ~179 M px."""
+    image = server._pil_image()
+    # Pillow raises at twice MAX_IMAGE_PIXELS and warns above it.
+    assert image.MAX_IMAGE_PIXELS >= 16384 * 16384
+
+
+def test_a_render_too_large_to_decode_is_a_clear_error(tmp_path, monkeypatch):
+    """A DecompressionBombError used to surface as 'a bug in the companion'."""
+    path = tmp_path / "export.png"
+    path.write_bytes(b"\x89PNG")
+    image = server._pil_image()
+
+    def bomb(*_args, **_kwargs):
+        raise image.DecompressionBombError("too many pixels")
+
+    monkeypatch.setattr(image, "open", bomb)
+    with pytest.raises(server.DungeondraftMCPError, match="too large to decode"):
+        server._wait_for_file(str(path), timeout=1.0)

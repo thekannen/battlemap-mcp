@@ -79,13 +79,13 @@ def test_images_pass_through_as_image_content(monkeypatch, tmp_path):
     monkeypatch.setattr(server.bridge, "request", lambda cmd, **params: {"path": "x"})
     monkeypatch.setattr(server, "_capture_path", lambda reported, expected=None: "x")
     monkeypatch.setattr(server, "_wait_for_file", lambda path, timeout=60.0: png.getvalue())
-    monkeypatch.setattr(server, "_prune_captures", lambda: 0)
+    monkeypatch.setattr(server, "_prune_captures", lambda **_: 0)
 
     image, caption = _call("screenshot", {}).content
     assert image.type == "image"
     assert image.mime_type == "image/png"
     # The client folds the image into the tool call, so the person asking to
-    # "see" the map needs the file: the caption must name it (C2, 2026-09-21).
+    # "see" the map needs the file: the caption must name it (2026-09-21).
     assert caption.type == "text"
     assert "Screenshot saved: x" in caption.text
     assert "the user cannot" in caption.text
@@ -160,7 +160,7 @@ def test_an_unwritable_timing_file_never_fails_a_tool(bridge, monkeypatch, tmp_p
 
 # The same client that cut server instructions at 2048 characters cuts tool
 # descriptions there too. list_assets was 3,083 characters, so the model never
-# saw its "up to 8 terms" rule: the S1 and S2 UAT workers sent 16 and 17
+# saw its "up to 8 terms" rule: two test clients sent 16 and 17
 # searches and each failed one call without knowing why (2026-09-21).
 DESCRIPTION_LIMIT = 2048
 
@@ -213,3 +213,54 @@ def test_an_unexpected_exception_message_is_kept_short(monkeypatch):
     text = _call("get_status", {}).content[0].text
     assert "RuntimeError" in text
     assert len(text) < 800
+
+
+def _unreachable(last_command):
+    def request(cmd, **params):
+        raise server.BridgeUnavailableError(
+            "The bridge stopped responding after the request was sent; "
+            "it may or may not have been executed.",
+            last_command=last_command,
+        )
+
+    return request
+
+
+def test_a_post_send_timeout_says_how_to_find_out_what_happened(monkeypatch):
+    """The model's natural next move was to repeat an edit that may have run."""
+    monkeypatch.setattr(server.bridge, "request", _unreachable({"cmd": "undo"}))
+    result = _call("undo", {})
+    assert result.is_error
+    text = result.content[0].text
+    assert "may or may not have been executed" in text
+    assert "get_status" in text and "undo_depth" in text
+    assert "before calling undo again" in text
+
+
+def test_a_failure_before_sending_gets_no_such_advice(monkeypatch):
+    monkeypatch.setattr(server.bridge, "request", _unreachable(None))
+    text = _call("undo", {}).content[0].text
+    assert "before calling undo again" not in text
+
+
+BATCH_SCHEMA_CAPS = [
+    ("place_objects", "objects", server.BATCH_LIMIT),
+    ("delete_elements", "ids", server.BATCH_LIMIT),
+    ("add_light", "lights", server.BATCH_LIMIT),
+    ("move_elements", "ids", server.MOVE_ELEMENTS_LIMIT),
+    ("set_soft_shadow", "ids", server.BATCH_LIMIT),
+    ("set_animated_door", "ids", server.BATCH_LIMIT),
+    ("preview_assets", "assets", server.PREVIEW_ASSETS_LIMIT),
+    ("sample_colors", "points", server.colors.MAX_POINTS),
+    ("scatter_objects", "avoid_rects", server.MAX_AVOID_RECTS),
+]
+
+
+@pytest.mark.parametrize(("name", "param", "cap"), BATCH_SCHEMA_CAPS)
+def test_every_batch_cap_is_in_the_schema(name, param, cap):
+    """These caps were only in prose and the body, as list_assets' once was."""
+    tool = next(t for t in asyncio.run(server.mcp.list_tools()) if t.name == name)
+    schema = tool.input_schema["properties"][param]
+    arrays = [schema] if schema.get("type") == "array" else schema.get("anyOf", [])
+    [array] = [branch for branch in arrays if branch.get("type") == "array"]
+    assert array["maxItems"] == cap

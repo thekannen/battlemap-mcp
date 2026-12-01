@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import image_import
+
 WOXELS_PER_GRID = 256
 # Endpoints this close (in grid units) are the same point. Exports round to
 # about 1e-6; doorway bounds land exactly on wall ends.
@@ -26,7 +28,7 @@ REGION_MARGIN = 1.0
 # load slowly and cost memory for no tracing benefit.
 TRACE_MAX_EDGE = 4096
 # Decoding is refused above this many pixels (about 1.2 GB as RGBA).
-TRACE_MAX_PIXELS = 300_000_000
+TRACE_MAX_PIXELS = image_import.PIXEL_LIMIT
 
 Point = tuple[float, float]
 
@@ -68,6 +70,9 @@ class Plan:
     blockers: list[dict[str, Any]] = field(default_factory=list)
     skipped: dict[str, int] = field(default_factory=dict)
     joined_doorways: int = 0
+    # Lights inside the region that cannot be built: Dungeondraft needs a
+    # range above 0, and some exporters write 0. Counted, never dropped silently.
+    lights_without_range: int = 0
 
 
 def read(path: Path) -> Uvtt:
@@ -377,10 +382,14 @@ def plan(
             if not inside(position):
                 result.skipped["lights"] += 1
                 continue
+            light_range = _number(record.get("range"), 2.0)
+            if light_range <= 0:
+                result.lights_without_range += 1
+                continue
             result.lights.append(
                 {
                     "position": woxels(position),
-                    "range": _number(record.get("range"), 2.0),
+                    "range": light_range,
                     "energy": _number(record.get("intensity"), 1.0),
                     "color": _argb_to_hex(record.get("color")) or "",
                     "shadows": bool(record.get("shadows", True)),
@@ -425,8 +434,7 @@ def decoded_image(uvtt: Uvtt):
     Pixel (0, 0) is the region's origin and one grid square is
     `pixels_per_grid` pixels, so map woxels convert with ppg / 256.
     """
-    from PIL import Image
-
+    Image = image_import.pillow()
     if uvtt.image_span is None:
         raise UvttError(f"{uvtt.path.name} has no image")
     start, end = uvtt.image_span
@@ -438,20 +446,27 @@ def decoded_image(uvtt: Uvtt):
     except (binascii.Error, ValueError) as exc:
         raise UvttError("the export's image is not valid base64") from exc
     del encoded
-    previous = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = TRACE_MAX_PIXELS
     try:
-        image = Image.open(io.BytesIO(png))
-        width, height = image.size
+        image = Image.open(io.BytesIO(png), formats=image_import.EXPORT_FORMATS)
+    except Image.UnidentifiedImageError as exc:
+        raise UvttError("the export's image is not a PNG, WEBP or JPEG") from exc
+    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise UvttError(f"the export's image cannot be read: {exc}") from exc
+    width, height = image.size
+    try:
         if width * height > TRACE_MAX_PIXELS:
             raise UvttError(
                 f"the export's image is {width}x{height}, too large to decode safely; "
                 "export it again at a lower pixels-per-grid"
             )
-        image.load()
-        return image
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous
+        try:
+            image.load()
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            raise UvttError(f"the export's image cannot be read: {exc}") from exc
+    except UvttError:
+        image.close()
+        raise
+    return image
 
 
 def write_trace_image(uvtt: Uvtt, directory: Path) -> tuple[Path, float]:
@@ -460,34 +475,28 @@ def write_trace_image(uvtt: Uvtt, directory: Path) -> tuple[Path, float]:
     Returns the file and the set_trace_image scale (woxels per pixel of the
     saved image) that makes it cover the region exactly.
     """
-    from PIL import Image
-
+    Image = image_import.pillow()
     if uvtt.image_span is None:
         raise UvttError(f"{uvtt.path.name} has no image to trace")
-    previous = Image.MAX_IMAGE_PIXELS
-    Image.MAX_IMAGE_PIXELS = TRACE_MAX_PIXELS
-    try:
-        with decoded_image(uvtt) as image:
-            width, height = image.size
-            # draft() is a no-op for PNG, so the whole image is decoded once.
-            # Shrinking an RGBA image in one go makes a second full-size
-            # premultiplied copy; a strip at a time copies only the strip.
-            # Measured on a 13312x13312 export: 1.97 GB peak became 1.41 GB.
-            whole = max(1, int(max(width, height) / TRACE_MAX_EDGE))
-            rgb = Image.new("RGB", (-(-width // whole), -(-height // whole)))
-            band = whole * 256
-            for top in range(0, height, band):
-                strip = image.crop((0, top, width, min(height, top + band))).convert("RGB")
-                rgb.paste(strip.reduce(whole) if whole > 1 else strip, (0, top // whole))
-                del strip
-        factor = max(rgb.width, rgb.height) / TRACE_MAX_EDGE
-        if factor > 1.0:
-            rgb = rgb.resize(
-                (max(1, round(rgb.width / factor)), max(1, round(rgb.height / factor))),
-                Image.Resampling.LANCZOS,
-            )
-    finally:
-        Image.MAX_IMAGE_PIXELS = previous
+    with decoded_image(uvtt) as image:
+        width, height = image.size
+        # draft() is a no-op for PNG, so the whole image is decoded once.
+        # Shrinking an RGBA image in one go makes a second full-size
+        # premultiplied copy; a strip at a time copies only the strip.
+        # Measured on a 13312x13312 export: 1.97 GB peak became 1.41 GB.
+        whole = max(1, int(max(width, height) / TRACE_MAX_EDGE))
+        rgb = Image.new("RGB", (-(-width // whole), -(-height // whole)))
+        band = whole * 256
+        for top in range(0, height, band):
+            strip = image.crop((0, top, width, min(height, top + band))).convert("RGB")
+            rgb.paste(strip.reduce(whole) if whole > 1 else strip, (0, top // whole))
+            del strip
+    factor = max(rgb.width, rgb.height) / TRACE_MAX_EDGE
+    if factor > 1.0:
+        rgb = rgb.resize(
+            (max(1, round(rgb.width / factor)), max(1, round(rgb.height / factor))),
+            Image.Resampling.LANCZOS,
+        )
     directory.mkdir(parents=True, exist_ok=True)
     # ASCII only: server._TRACE_NAME must recognise the file to clean it up.
     stem = "".join(

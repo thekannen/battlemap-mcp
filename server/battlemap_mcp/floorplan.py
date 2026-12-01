@@ -31,11 +31,12 @@ import re
 from collections import deque
 from dataclasses import dataclass, field
 
+from .geometry import WOXELS_PER_TILE, Segment, wall_segments
+
 # Analysis cell size in woxels. A quarter tile: fine enough that a doorway is
 # several cells wide and cannot be sealed by rounding, coarse enough that a
 # large map stays a few tens of thousands of cells.
 CELL_WOXELS = 64
-WOXELS_PER_TILE = 256
 
 # Regions smaller than this are rasterisation crumbs — the sliver between two
 # nearly-touching walls — not rooms anyone built.
@@ -86,25 +87,22 @@ def vtt_closed(asset: str) -> bool:
     return portal_role(asset) == "door"
 
 
-def _segments(walls: list[dict]) -> list[tuple[float, float, float, float]]:
-    """Flatten wall polylines into segments, closing the ones marked as loops."""
-    out = []
-    for wall in walls:
-        points = wall.get("points") or []
-        if len(points) < 2:
-            continue
-        for index in range(len(points) - 1):
-            (x0, y0), (x1, y1) = points[index], points[index + 1]
-            out.append((float(x0), float(y0), float(x1), float(y1)))
-        if wall.get("loop"):
-            (x0, y0), (x1, y1) = points[-1], points[0]
-            out.append((float(x0), float(y0), float(x1), float(y1)))
-    return out
+def _blocked_grid(
+    map_size_woxels: tuple[float, float], walls: list[dict], cell: int
+) -> tuple[int, int, set[tuple[int, int]]]:
+    """The analysis grid's columns and rows, and the cells the walls cover."""
+    width, height = float(map_size_woxels[0]), float(map_size_woxels[1])
+    columns = max(1, int(width // cell))
+    rows = max(1, int(height // cell))
+    blocked: set[tuple[int, int]] = set()
+    for segment, _ in wall_segments(walls):
+        _paint_segment(blocked, segment, cell, columns, rows)
+    return columns, rows, blocked
 
 
 def _paint_segment(
     blocked: set[tuple[int, int]],
-    segment: tuple[float, float, float, float],
+    segment: Segment,
     cell: int,
     columns: int,
     rows: int,
@@ -115,19 +113,33 @@ def _paint_segment(
     would leave a one-cell hole that the flood pours through and silently
     merges two rooms.
     """
-    x0, y0, x1, y1 = segment
+    x0, y0, x1, y1 = segment.x0, segment.y0, segment.x1, segment.y1
     length = max(abs(x1 - x0), abs(y1 - y0))
     steps = max(1, int(length / (cell / 2)) + 1)
     for step in range(steps + 1):
         t = step / steps
-        cx = int((x0 + (x1 - x0) * t) // cell)
-        cy = int((y0 + (y1 - y0) * t) // cell)
+        cx = edge_cell(x0 + (x1 - x0) * t, cell, columns)
+        cy = edge_cell(y0 + (y1 - y0) * t, cell, rows)
         if 0 <= cx < columns and 0 <= cy < rows:
             blocked.add((cx, cy))
 
 
-def _portal_cells(portal: dict, cell: int, columns: int, rows: int) -> set[tuple[int, int]]:
-    """Cells a portal opens, from its position and radius."""
+def edge_cell(value: float, cell: int, count: int) -> int:
+    """The cell a coordinate falls in, a wall exactly on the far edge included.
+
+    A wall at x == map width lands in column `columns`, one past the grid.
+    Dropping it left a room built against the right or bottom edge open to
+    the border, so it read as exterior ground.
+    """
+    index = int(value // cell)
+    return count - 1 if index == count and value <= count * cell else index
+
+
+def _portal_cells(
+    portal: dict, cell: int, columns: int, rows: int
+) -> tuple[set[tuple[int, int]], bool]:
+    """Cells a portal opens, from its position and radius, and whether its
+    opening reaches past the map's edge, which is outside."""
     position = portal.get("position") or [0, 0]
     radius = float(portal.get("radius") or 64.0)
     px, py = float(position[0]), float(position[1])
@@ -136,12 +148,15 @@ def _portal_cells(portal: dict, cell: int, columns: int, rows: int) -> set[tuple
     reach = max(1, int((radius + cell) // cell))
     cx0, cy0 = int(px // cell), int(py // cell)
     cells = set()
+    off_map = False
     for dx in range(-reach, reach + 1):
         for dy in range(-reach, reach + 1):
             cx, cy = cx0 + dx, cy0 + dy
             if 0 <= cx < columns and 0 <= cy < rows:
                 cells.add((cx, cy))
-    return cells
+            else:
+                off_map = True
+    return cells, off_map
 
 
 def _flood(
@@ -171,6 +186,23 @@ def _flood(
     return labels, component
 
 
+# The flood label standing for everything past the map's edge. Flood labels
+# start at 1.
+OFF_MAP = 0
+
+
+def _border(columns: int, rows: int) -> set[tuple[int, int]]:
+    """The cells along the map's four edges."""
+    return {(x, y) for x in range(columns) for y in (0, rows - 1)} | {
+        (x, y) for y in range(rows) for x in (0, columns - 1)
+    }
+
+
+def _exterior_labels(labels: dict[tuple[int, int], int], columns: int, rows: int) -> set[int]:
+    """Flood components that touch the map border: the outside."""
+    return {labels[position] for position in _border(columns, rows) if position in labels}
+
+
 def _bounds(cells: list[tuple[int, int]], cell: int) -> tuple[float, float, float, float]:
     xs = [c[0] for c in cells]
     ys = [c[1] for c in cells]
@@ -196,25 +228,11 @@ def structure_cells(
     terrain, so it reads as unpainted no matter how finished it is — counting it
     would report every correctly built map as a failure.
     """
-    width, height = float(map_size_woxels[0]), float(map_size_woxels[1])
-    columns = max(1, int(width // cell))
-    rows = max(1, int(height // cell))
-
-    blocked: set[tuple[int, int]] = set()
-    for segment in _segments(walls):
-        _paint_segment(blocked, segment, cell, columns, rows)
+    columns, rows, blocked = _blocked_grid(map_size_woxels, walls, cell)
 
     labels, _ = _flood(columns, rows, blocked)
 
-    exterior: set[int] = set()
-    for x in range(columns):
-        for y in (0, rows - 1):
-            if (x, y) in labels:
-                exterior.add(labels[(x, y)])
-    for y in range(rows):
-        for x in (0, columns - 1):
-            if (x, y) in labels:
-                exterior.add(labels[(x, y)])
+    exterior = _exterior_labels(labels, columns, rows)
 
     by_component: dict[int, list[tuple[int, int]]] = {}
     for position, label in labels.items():
@@ -240,13 +258,7 @@ def analyse(
     min_room_tiles: float = MIN_ROOM_TILES,
 ) -> dict:
     """Return a structural report for one level. Read-only, pure geometry."""
-    width, height = float(map_size_woxels[0]), float(map_size_woxels[1])
-    columns = max(1, int(width // cell))
-    rows = max(1, int(height // cell))
-
-    blocked: set[tuple[int, int]] = set()
-    for segment in _segments(walls):
-        _paint_segment(blocked, segment, cell, columns, rows)
+    columns, rows, blocked = _blocked_grid(map_size_woxels, walls, cell)
 
     # Doors shut: the enclosed regions.
     shut_labels, _ = _flood(columns, rows, blocked)
@@ -254,35 +266,29 @@ def analyse(
     # Doors open: what is actually walkable.
     opened = set(blocked)
     portal_opening: dict[int, set[tuple[int, int]]] = {}
+    portal_off_map: set[int] = set()
     for portal in portals:
-        opening_cells = _portal_cells(portal, cell, columns, rows)
-        portal_opening[int(portal.get("id", -1))] = opening_cells
-        opened -= opening_cells
+        portal_id = int(portal.get("id", -1))
+        portal_opening[portal_id], off_map = _portal_cells(portal, cell, columns, rows)
+        if off_map:
+            portal_off_map.add(portal_id)
+        opened -= portal_opening[portal_id]
     open_labels, _ = _flood(columns, rows, opened)
 
-    # The exterior is whatever the map border sits in. Taken from the shut
-    # flood, since a door should not change what counts as outside.
-    exterior_components = set()
-    for x in range(columns):
-        for y in (0, rows - 1):
-            if (x, y) in shut_labels:
-                exterior_components.add(shut_labels[(x, y)])
-    for y in range(rows):
-        for x in (0, columns - 1):
-            if (x, y) in shut_labels:
-                exterior_components.add(shut_labels[(x, y)])
+    # The exterior is whatever the map border sits in, and beyond the map.
+    # Taken from the shut flood, since a door should not change what counts
+    # as outside.
+    exterior_components = _exterior_labels(shut_labels, columns, rows) | {OFF_MAP}
 
     by_component: dict[int, list[tuple[int, int]]] = {}
     for position, label in shut_labels.items():
         by_component.setdefault(label, []).append(position)
 
-    # Which open-flood components the exterior occupies. Anything sharing one
-    # of these can be walked to from outside.
-    exterior_open: set[int] = set()
-    for component in exterior_components:
-        for position in by_component.get(component, []):
-            if position in open_labels:
-                exterior_open.add(open_labels[position])
+    # Which open-flood components reach the map border. Anything sharing one
+    # of these can be walked to from outside. Every shut-flood exterior cell is
+    # still open here, so this includes them, and it also catches a door in a
+    # wall ON the border, whose outside is off the map.
+    exterior_open = _exterior_labels(open_labels, columns, rows)
 
     cell_area_tiles = (cell / WOXELS_PER_TILE) ** 2
     findings = Findings()
@@ -323,6 +329,8 @@ def analyse(
         # A door whose two sides are the same region connects nothing. Compare
         # the shut-flood labels around the opening.
         sides = {shut_labels[c] for c in opening if c in shut_labels}
+        if portal_id in portal_off_map:
+            sides.add(OFF_MAP)
         if len(sides) < 2:
             findings.portals_to_nowhere.append(portal_id)
         elif sides & exterior_components:

@@ -1,5 +1,3 @@
-"""Runtime behavior and validation."""
-
 import json
 import os
 import struct
@@ -270,3 +268,96 @@ def test_a_missing_asset_folder_is_explained(tmp_path, monkeypatch):
         pack_contents.assets_directory()
     monkeypatch.setenv(pack_contents.ASSETS_DIR_ENV, str(tmp_path))
     assert pack_contents.assets_directory() == tmp_path
+
+
+# --- Malformed packs -------------------------------------------------
+# One bad file in the asset folder used to turn search_pack_contents and
+# inspect_map_file into "Error executing tool". Each must be reported under
+# `unreadable` while the good packs are still searched.
+
+
+def _header(count):
+    return (
+        struct.pack("<5I", pack_contents.PCK_MAGIC, 1, 3, 4, 2)
+        + b"\0" * 64
+        + (struct.pack("<I", count))
+    )
+
+
+def _one_entry(name: bytes, offset: int, size: int) -> bytes:
+    return struct.pack("<I", len(name)) + name + struct.pack("<QQ", offset, size) + b"\0" * 16
+
+
+def _deep_json_pack(path):
+    name = b"res://packs/DEEP0001/pack.json"
+    deep = b"[" * 100_000
+    path.write_bytes(_header(1) + _one_entry(name, 20 + 64 + 4 + 36 + len(name), len(deep)) + deep)
+
+
+MALFORMED = {
+    "truncated index": lambda: _header(3) + _one_entry(b"res://packs/X/pack.json", 0, 1)[:10],
+    "count past the file": lambda: _header(0xFFFFFFFF),
+    "offset past the file": lambda: (
+        _header(1) + _one_entry(b"res://packs/BADOFF01/pack.json", 1 << 40, 10)
+    ),
+    "offset past 2^63": lambda: (
+        _header(1) + _one_entry(b"res://packs/BADOFF02/pack.json", (1 << 64) - 1, 10)
+    ),
+    "not utf-8 path": lambda: _header(1) + _one_entry(b"\xff\xfe", 0, 0),
+    "header only": lambda: _header(1)[:30],
+}
+
+
+@pytest.mark.parametrize("shape", sorted(MALFORMED))
+def test_a_malformed_pack_is_a_pack_read_error(tmp_path, shape):
+    bad = tmp_path / "bad.dungeondraft_pack"
+    bad.write_bytes(MALFORMED[shape]())
+    with pytest.raises(pack_contents.PackReadError):
+        pack_contents.load_pack(bad)
+
+
+def test_deeply_nested_pack_json_is_a_pack_read_error(tmp_path):
+    bad = tmp_path / "deep.dungeondraft_pack"
+    _deep_json_pack(bad)
+    with pytest.raises(pack_contents.PackReadError):
+        pack_contents.load_pack(bad)
+
+
+def test_deeply_nested_tags_do_not_hide_the_pack(tmp_path):
+    path = write_pack(
+        tmp_path / "Tags.dungeondraft_pack", "TAGS0001", {"textures/objects/Chair.png": ART}
+    )
+    # Replace the pack with one whose tags file nests too deep to parse.
+    prefix = "res://packs/TAGS0001/"
+    contents = {
+        prefix + "pack.json": json.dumps({"name": "Tags", "id": "TAGS0001"}).encode(),
+        prefix + "data/default.dungeondraft_tags": b"[" * 100_000,
+        prefix + "textures/objects/Chair.png": ART,
+    }
+    names = [n.encode() for n in contents]
+    start = 20 + 64 + 4 + sum(36 + len(n) for n in names)
+    index, body = b"", b""
+    for name, data in zip(names, contents.values(), strict=True):
+        index += _one_entry(name, start + len(body), len(data))
+        body += data
+    path.write_bytes(_header(len(contents)) + index + body)
+    pack = pack_contents.load_pack(path)
+    assert [p for p, _ in pack.assets["Objects"]] == [prefix + "textures/objects/Chair.png"]
+
+
+def test_a_count_above_the_cap_is_refused_before_reading(tmp_path, monkeypatch):
+    monkeypatch.setattr(pack_contents, "MAX_INDEX_ENTRIES", 2)
+    path = furniture(tmp_path)
+    with pytest.raises(pack_contents.PackReadError, match="entries"):
+        pack_contents.read_pack(path)
+
+
+def test_one_bad_pack_does_not_hide_the_others(tmp_path):
+    furniture(tmp_path)
+    for i, shape in enumerate(sorted(MALFORMED)):
+        (tmp_path / f"bad{i}.dungeondraft_pack").write_bytes(MALFORMED[shape]())
+    _deep_json_pack(tmp_path / "deep.dungeondraft_pack")
+    found = pack_contents.discover(tmp_path)
+    assert list(found["packs"]) == ["FURN0001"]
+    assert len(found["unreadable"]) == len(MALFORMED) + 1
+    assert all(row["reason"] for row in found["unreadable"])

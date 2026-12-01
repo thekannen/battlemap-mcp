@@ -1,6 +1,6 @@
 """A capture path comes from whatever answers the bridge port. Never trust it.
 
-Security review 2026-09-13: anything listening on the port answers these
+Anything listening on the port answers these
 requests, and the server used to read whichever path the answer named and hand
 the bytes to the model.
 """

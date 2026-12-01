@@ -34,6 +34,8 @@ import math
 import re
 from dataclasses import dataclass
 
+from .geometry import Segment, rotate, rotation, turn, wall_segments
+
 # How far an object may cross a wall's centre line before it counts as
 # intruding. Furniture is *supposed* to sit flush against walls, and a wall has
 # real thickness, so only genuine penetration well past the line on BOTH sides
@@ -58,17 +60,17 @@ class Box:
     rotation_deg: float
 
     def corners(self) -> list[tuple[float, float]]:
-        theta = math.radians(self.rotation_deg)
-        cos_t, sin_t = math.cos(theta), math.sin(theta)
-        return [
-            (self.cx + dx * cos_t - dy * sin_t, self.cy + dx * sin_t + dy * cos_t)
-            for dx, dy in (
-                (-self.half_w, -self.half_h),
-                (self.half_w, -self.half_h),
-                (self.half_w, self.half_h),
-                (-self.half_w, self.half_h),
-            )
-        ]
+        cos_t, sin_t = rotation(self.rotation_deg)
+        out = []
+        for dx, dy in (
+            (-self.half_w, -self.half_h),
+            (self.half_w, -self.half_h),
+            (self.half_w, self.half_h),
+            (-self.half_w, self.half_h),
+        ):
+            rx, ry = turn(dx, dy, cos_t, sin_t)
+            out.append((self.cx + rx, self.cy + ry))
+        return out
 
     def bounds(self) -> list[float]:
         """Axis-aligned extent AFTER rotation: where the object actually reaches.
@@ -87,10 +89,7 @@ class Box:
 
         Done in the box's own frame, which is what makes rotation free.
         """
-        theta = math.radians(-self.rotation_deg)
-        dx, dy = px - self.cx, py - self.cy
-        local_x = dx * math.cos(theta) - dy * math.sin(theta)
-        local_y = dx * math.sin(theta) + dy * math.cos(theta)
+        local_x, local_y = rotate(px - self.cx, py - self.cy, -self.rotation_deg)
         outside_x = max(0.0, abs(local_x) - self.half_w)
         outside_y = max(0.0, abs(local_y) - self.half_h)
         return math.hypot(outside_x, outside_y)
@@ -107,6 +106,10 @@ def box_for(element: dict) -> Box | None:
     position = element.get("position")
     size = element.get("texture_size")
     if not position or not size or len(size) < 2 or len(position) < 2:
+        return None
+    # The bridge sends null for a number JSON cannot carry (an infinite
+    # position): such an element has no footprint to measure.
+    if None in (*position[:2], *size[:2]):
         return None
     scale = abs(float(element.get("scale") or 1.0))
     width = float(size[0]) * scale
@@ -132,7 +135,7 @@ def opaque_box_for(element: dict) -> Box | None:
     box = box_for(element)
     rect = element.get("opaque_rect")
     size = element.get("texture_size")
-    if box is None or not rect or not size or len(rect) < 4:
+    if box is None or not rect or not size or len(rect) < 4 or None in rect[:4]:
         return None
     if float(rect[2]) <= 0 or float(rect[3]) <= 0:
         return None
@@ -141,10 +144,10 @@ def opaque_box_for(element: dict) -> Box | None:
     # A mirrored object (negative scale) carries its art's offset to the other side.
     off_x = (float(rect[0]) + float(rect[2]) / 2.0 - float(size[0]) / 2.0) * scale
     off_y = (float(rect[1]) + float(rect[3]) / 2.0 - float(size[1]) / 2.0) * magnitude
-    theta = math.radians(box.rotation_deg)
+    turned_x, turned_y = rotate(off_x, off_y, box.rotation_deg)
     return Box(
-        cx=box.cx + off_x * math.cos(theta) - off_y * math.sin(theta),
-        cy=box.cy + off_x * math.sin(theta) + off_y * math.cos(theta),
+        cx=box.cx + turned_x,
+        cy=box.cy + turned_y,
         half_w=float(rect[2]) * magnitude / 2.0,
         half_h=float(rect[3]) * magnitude / 2.0,
         rotation_deg=box.rotation_deg,
@@ -165,29 +168,8 @@ def add_bounds(element: dict) -> dict:
     return element
 
 
-@dataclass(frozen=True)
-class Segment:
-    x0: float
-    y0: float
-    x1: float
-    y1: float
-    wall_id: int
-
-
 def _segments(walls: list[dict]) -> list[Segment]:
-    out: list[Segment] = []
-    for wall in walls:
-        points = wall.get("points") or []
-        wall_id = int(wall.get("id", -1))
-        if len(points) < 2:
-            continue
-        for index in range(len(points) - 1):
-            (x0, y0), (x1, y1) = points[index], points[index + 1]
-            out.append(Segment(float(x0), float(y0), float(x1), float(y1), wall_id))
-        if wall.get("loop"):
-            (x0, y0), (x1, y1) = points[-1], points[0]
-            out.append(Segment(float(x0), float(y0), float(x1), float(y1), wall_id))
-    return out
+    return [segment for segment, _ in wall_segments(walls)]
 
 
 def _straddles(box: Box, segment: Segment, tolerance: float) -> bool:
@@ -284,8 +266,7 @@ def _mounting(box: Box, segment: Segment) -> tuple[float, bool]:
     across = [(cx - segment.x0) * nx + (cy - segment.y0) * ny for cx, cy in box.corners()]
     room_side = 1.0 if max(across) >= -min(across) else -1.0
     far_depth = -min(across) if room_side > 0 else max(across)
-    theta = math.radians(box.rotation_deg)
-    forward_x, forward_y = -math.sin(theta), math.cos(theta)
+    forward_x, forward_y = rotate(0.0, 1.0, box.rotation_deg)
     faces_room = (forward_x * nx + forward_y * ny) * room_side > 0.0
     return far_depth, faces_room
 
@@ -489,13 +470,12 @@ def _point_segment_distance(px: float, py: float, segment: Segment) -> float:
 
 def _box_segment_distance(box: Box, segment: Segment) -> float:
     """Shortest distance between an oriented box and a wall segment; 0 if they touch."""
+
     # Work in the box's own frame, where it is an axis-aligned rectangle.
-    theta = math.radians(-box.rotation_deg)
-    cos_t, sin_t = math.cos(theta), math.sin(theta)
+    cos_t, sin_t = rotation(-box.rotation_deg)
 
     def local(x: float, y: float) -> tuple[float, float]:
-        dx, dy = x - box.cx, y - box.cy
-        return dx * cos_t - dy * sin_t, dx * sin_t + dy * cos_t
+        return turn(x - box.cx, y - box.cy, cos_t, sin_t)
 
     (ax, ay), (bx, by) = local(segment.x0, segment.y0), local(segment.x1, segment.y1)
     # Liang-Barsky: does the segment enter the rectangle at all?

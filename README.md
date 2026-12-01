@@ -21,7 +21,10 @@ battlemap-mcp notices these Dungeondraft mods when they are loaded and works wit
 | [Unofficial Patch](https://github.com/Moulkator/UnofficialPatch) by Moulk | Resizes maps up to 200 tiles a side and uses the Above Lights layer. Keeps your Free Transform shapes and groups when it moves or copies objects, and leaves the patch's extra terrain slots alone. |
 | [Custom Snap Mod](https://github.com/Lievven/Snappy-Mod) by Lievven | Reads your square, hex or custom grid and, when you ask, places things on it, as your cursor would. It never changes your snap settings. |
 | [Soft Shadows](https://github.com/Moulkator/SoftShadows) by Moulk | Adds, adjusts and removes soft shadows on objects, walls and paths, and keeps your own shadows when it moves, edits, deletes, undoes or copies them. Roof and pattern shadows are left as you set them. |
+| Theme Search by Moulk | Searches objects by theme, such as "kitchen" or "tavern". |
+| Better Terrain Tool by Moulk | Keeps its painted layers in place when a map is trimmed from the left or top, and saves its latest layers. |
 | [Sketch Tool](https://github.com/Moulkator/SketchTool) by Moulk | Keeps your sketch notes out of the map images it exports, as Dungeondraft's own Export does. |
+| Animated Doors by CePeU | Marks free-standing doors and objects as animated doors, changes their settings, and keeps those settings when it copies them. Doors set into walls are left out, as the mod leaves them. Its animated Universal VTT comes only from the mod's own Export window. |
 
 Some steps depend on a mod's version, and run only on the versions they were checked against. Details: [Using other mods](https://knownframe.com/battlemap-mcp/docs/other-mods/).
 
@@ -44,6 +47,52 @@ All of them, plus Shorts: [knownframe.com/battlemap-mcp/videos](https://knownfra
 
 You need **Dungeondraft 1.2.0.1** and an AI app that can run local MCP servers, on the same computer. Follow **[Get started](https://knownframe.com/battlemap-mcp/docs/get-started/)**, then the [Windows](https://knownframe.com/battlemap-mcp/docs/windows/), [macOS](https://knownframe.com/battlemap-mcp/docs/macos/) or [Linux](https://knownframe.com/battlemap-mcp/docs/linux/) guide. Downloads are on the [Releases](https://github.com/thekannen/battlemap-mcp/releases) page. Prefer to watch? The [setup video](https://youtu.be/z4hD-ntjhGE) installs everything with the Claude desktop app, start to finish.
 
+### Install with uv or pip
+
+If you have [uv](https://docs.astral.sh/uv/) or Python 3.11 or newer, you can install the server from [PyPI](https://pypi.org/project/battlemap-mcp/) instead of downloading a companion (from 1.5.0):
+
+```text
+uv tool install battlemap-mcp
+uv tool update-shell
+```
+
+Then, in a new terminal and with Dungeondraft closed:
+
+```text
+battlemap-mcp install
+battlemap-mcp setup --client claude-code
+```
+
+**This installs the server. The Dungeondraft mod is a second step, which the tool does for you:** `install` copies it into your mods folder (or ask your assistant to install the bridge), and you still enable it in Dungeondraft. `setup` also takes `codex` and `opencode`.
+
+Upgrade with `uv tool upgrade battlemap-mcp`, then run `battlemap-mcp install --force` and `battlemap-mcp setup --client claude-code --force` (which updates the skills), and restart Dungeondraft and your AI app. [The PyPI page](https://pypi.org/project/battlemap-mcp/) also covers `uvx`, `pipx` and `pip`.
+
+### Debian and Ubuntu package
+
+From 1.5.0, each release has a `battlemap-mcp_<version>_amd64.deb` for 64-bit Intel/AMD Linux. Download it from [Releases](https://github.com/thekannen/battlemap-mcp/releases), then:
+
+```bash
+sudo apt install ./battlemap-mcp_<version>_amd64.deb
+```
+
+The package installs the program only. Then, as yourself (not with `sudo`) and with Dungeondraft closed:
+
+```bash
+battlemap-mcp install
+```
+
+```bash
+battlemap-mcp setup --client claude-code
+```
+
+`install` copies the mod into your mods folder, and you enable it in Dungeondraft. `setup` also takes `codex` and `opencode`. With a map open, check the connection with `battlemap-mcp doctor --live --brief`.
+
+There is no package repository, so to update, install the next release's `.deb` the same way. Then run `battlemap-mcp install --force` and `battlemap-mcp setup --client claude-code --force`. `sudo apt remove battlemap-mcp` removes the program and leaves your settings, the mod and the skills. The package has not been tried with the editor on a native Linux desktop yet.
+
+### Update
+
+From 1.5.0, a downloaded companion can update in one step: ask your assistant to update, or run `battlemap-mcp update` in its folder. It shows what it will do and waits for your yes. Moving to 1.5.0 from an older version, and every other kind of install, uses that install's own upgrade; see [Update or remove](https://knownframe.com/battlemap-mcp/docs/update-or-remove/) and [how updates are checked](docs/updates.md).
+
 <a id="5-include-your-asset-packs"></a>
 
 ### Include your asset packs
@@ -55,6 +104,9 @@ See [Include your asset packs](https://knownframe.com/battlemap-mcp/docs/asset-p
 Use the Claude desktop extension or the Claude Code plugin: see [Install from Claude](https://knownframe.com/battlemap-mcp/docs/install-from-claude/).
 
 ### Platform limits
+
+- **Emoji on Windows.** A request containing an emoji, such as a text label, is refused and nothing runs, even though the error says the command may have run. Dungeondraft on Windows does not keep emoji in labels either.
+- **A pack's first load.** The first time Dungeondraft loads an asset pack, building its preview pictures can crash it (seen on Windows, macOS and Linux). Start it again and reopen the map; pictures already made are kept.
 
 See [Platform limits](https://knownframe.com/battlemap-mcp/docs/known-limitations/#platform-limits).
 

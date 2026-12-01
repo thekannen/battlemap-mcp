@@ -2,12 +2,14 @@
 """Run all offline checks, returning nonzero when any check fails.
 
 Use python tools/gate.py --quick to skip slower checks while iterating.
-Live acceptance checks run separately against an explicitly named disposable map."""
+Checks against a running Dungeondraft are not part of this gate."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -24,23 +26,96 @@ PYTHON = str(_LOCAL) if _LOCAL.exists() else sys.executable
 
 # (label, argv, cwd, slow). Ordered cheapest-first so a typo fails in a second
 # rather than after the test suite.
+# Root tools/ is linted whole: release, packaging and repository checks.
+RELEASE_TOOLS = [str(REPO / "tools")]
+
+# ci.yml runs `python tools/gate.py` and nothing else, so this list is the only
+# definition of "green". Add a check here, never as a separate CI step.
 CHECKS: list[tuple[str, list[str], pathlib.Path, bool]] = [
+    ("release versions", [PYTHON, str(REPO / "tools" / "release.py"), "check"], SERVER, False),
+    ("ruff release tools", [PYTHON, "-m", "ruff", "check", *RELEASE_TOOLS], SERVER, False),
+    (
+        "ruff format release tools",
+        [PYTHON, "-m", "ruff", "format", "--check", *RELEASE_TOOLS],
+        SERVER,
+        False,
+    ),
     ("ruff format", [PYTHON, "-m", "ruff", "format", "--check", "."], SERVER, False),
     ("ruff lint", [PYTHON, "-m", "ruff", "check", "."], SERVER, False),
     ("gdscript", [PYTHON, "tools/check_gdscript.py"], SERVER, False),
     ("command contract", [PYTHON, "tools/check_command_contract.py"], SERVER, False),
     ("tool lifecycle", [PYTHON, "tools/check_tool_lifecycle.py"], SERVER, False),
     ("engine guards", [PYTHON, "tools/check_engine_guards.py"], SERVER, False),
-    ("skills", [PYTHON, str(REPO / "tools" / "check_skills.py")], SERVER, False),
+    ("skills", [PYTHON, str(REPO / "tools" / "check_skills.py"), str(REPO)], SERVER, False),
     ("agent docs", [PYTHON, str(REPO / "tools" / "check_agent_docs.py")], SERVER, False),
     ("types", [PYTHON, "-m", "mypy", "battlemap_mcp"], SERVER, True),
     ("tests", [PYTHON, "-m", "pytest", "-q"], SERVER, True),
 ]
-# A trial public export, whose content scan nothing else runs. Development
-# only: the exported tree has no exporter, and its own gate skips this.
-if (REPO / "tools" / "export_public.py").exists():
-    CHECKS.append(
-        ("public export", [PYTHON, str(REPO / "tools" / "check_public_export.py")], SERVER, True)
+# A failed check that rewrote a committed file, mapped to that file: the gate
+# restores it so a failure leaves the tree as it was found.
+RESTORE_ON_FAILURE: dict[str, str] = {}
+
+
+# The runtime a release ships. A gate run on other versions still says
+# something, but not that the release's own runtime passes.
+CONSTRAINTS = REPO / "packaging" / "constraints.txt"
+PINNED = ("mcp", "pillow", "pydantic", "cryptography")
+
+
+def release_pins(text: str) -> dict[str, str]:
+    """The version of each PINNED package the constraints give this machine."""
+    from packaging.markers import Marker
+
+    pins = {}
+    for line in text.splitlines():
+        found = re.match(r"([A-Za-z0-9._-]+)==([^\s;\\]+)\s*(?:;([^\\]*))?", line)
+        if not found or found[1].lower() not in PINNED:
+            continue
+        if found[3] is None or Marker(found[3].strip()).evaluate():
+            pins[found[1].lower()] = found[2]
+    return pins
+
+
+def installed_versions() -> dict[str, str]:
+    """What the interpreter the checks run under has of each PINNED package."""
+    code = (
+        "import json, sys\n"
+        "from importlib.metadata import PackageNotFoundError, version\n"
+        "found = {}\n"
+        "for name in sys.argv[1:]:\n"
+        "    try:\n"
+        "        found[name] = version(name)\n"
+        "    except PackageNotFoundError:\n"
+        "        pass\n"
+        "print(json.dumps(found))\n"
+    )
+    result = subprocess.run(
+        [PYTHON, "-c", code, *PINNED], capture_output=True, text=True, check=True
+    )
+    return json.loads(result.stdout)
+
+
+def environment_warning() -> str:
+    """ "" when the interpreter matches the release's pins, else what differs."""
+    try:
+        pins = release_pins(CONSTRAINTS.read_text(encoding="utf-8"))
+        installed = installed_versions()
+    except (ImportError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        return f"WARNING: could not compare this Python with the release pins: {error!r}"
+    differs = [
+        f"  {name}: {installed.get(name, 'not installed')} here, "
+        f"{pins.get(name, 'no pin found')} in the release"
+        for name in PINNED
+        if name not in pins or installed.get(name) != pins[name]
+    ]
+    if not differs:
+        return ""
+    return "\n".join(
+        [
+            f"WARNING: this Python ({PYTHON}) is not the release's pinned runtime "
+            f"(packaging/constraints.txt); these checks did not test it:",
+            *differs,
+        ]
     )
 
 
@@ -59,7 +134,18 @@ def main() -> int:
             print(f"  ok    {label}")
             continue
         print(f"  FAIL  {label}")
-        failures.append((label, ((result.stdout or "") + (result.stderr or "")).strip()))
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        restore = RESTORE_ON_FAILURE.get(label)
+        if restore:
+            # To keep the new text, rerun the step that wrote it and commit it.
+            subprocess.run(["git", "checkout", "--", restore], cwd=REPO, check=False)
+            output += "\n(restored; rerun the step that wrote it and commit the file to fix)"
+        failures.append((label, output))
+
+    warning = environment_warning()
+    if warning:
+        # Not a failure: it says what a pass here does and does not show.
+        print(f"\n{warning}")
 
     if not failures:
         print("\nall checks passed")

@@ -224,7 +224,6 @@ def test_a_light_over_a_hearth_is_explained():
 
 
 def test_a_light_over_a_stove_is_explained():
-    """Runtime behavior and validation."""
     report = find_unexplained_lights(
         [light(1, 900, 900)], [obj(2, "activities/cooking/stove_01.png", 930, 910)]
     )
@@ -258,3 +257,50 @@ def test_the_named_emitter_is_reported_so_the_match_can_be_judged():
 
 def test_no_lights_is_clean_rather_than_an_error():
     assert find_unexplained_lights([], [])["ok"] is True
+
+
+# --- edges and expanded slots -------------------------------------------------
+
+
+def test_a_room_filling_the_whole_map_has_no_bare_ground():
+    """Its far walls lie on the map edge; the interior is floored, not open."""
+    whole = {"id": 1, "loop": True, "points": [[0, 0], [MAP[0], 0], [MAP[0], MAP[1]], [0, MAP[1]]]}
+    report = find_bare_ground(MAP, grid(lambda x, y: BASE, 16), [whole], slots=PRISTINE)
+    assert report["sampled"] == 0
+    assert report["ok"] is True
+
+
+def test_ground_painted_in_slots_four_to_seven_is_not_bare():
+    """get_terrain reports slots 4-7 in weights2; all eight are one blend."""
+    slots = PRISTINE + [GRASS, "", "", ""]
+    report = find_bare_ground(
+        MAP,
+        grid(lambda x, y: [0, 0, 0, 0], 8),
+        [],
+        slots=slots,
+        weights2=grid(lambda x, y: [1, 0, 0, 0], 8),
+    )
+    assert report["bare"] == 0
+    assert report["ok"] is True
+    assert report["materials"] == {"terrain_grass.png": 1.0}
+
+
+def test_slots_four_to_seven_left_default_are_still_bare():
+    slots = PRISTINE + [LIMESTONE, "", "", ""]
+    report = find_bare_ground(
+        MAP,
+        grid(lambda x, y: [0.5, 0, 0, 0], 8),
+        [],
+        slots=slots,
+        weights2=grid(lambda x, y: [0.5, 0, 0, 0], 8),
+    )
+    assert report["ok"] is False
+    assert report["fraction"] == 1.0
+
+
+def test_an_empty_weights2_reads_as_four_slots():
+    """A bridge without a second splat sends weights2 == []."""
+    report = find_bare_ground(
+        MAP, grid(lambda x, y: SLOT1, 8), [], slots=[LIMESTONE, GRASS, "", ""], weights2=[]
+    )
+    assert report["ok"] is True

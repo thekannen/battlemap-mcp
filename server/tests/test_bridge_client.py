@@ -198,3 +198,231 @@ def test_an_impostor_error_says_where_the_token_came_from(fake_bridge):
     fake_bridge.mode = "impostor"
     with pytest.raises(BridgePeerUntrustedError, match="read its token from"):
         client(fake_bridge).request("ping")
+
+
+def test_a_dead_bridge_error_does_not_leak_the_token():
+    from battlemap_mcp.errors import BridgeUnavailableError
+
+    exc = BridgeUnavailableError(
+        "The bridge accepted the connection but sent no response.",
+        last_command={"cmd": "place_object", "token": "s3cret-token-value", "asset": "x.png"},
+    )
+    assert "s3cret-token-value" not in str(exc)
+    assert "s3cret-token-value" not in repr(exc.last_command)
+    assert exc.last_command["token"] == "<redacted>"
+    # the diagnostic value is kept: you can still see which command died
+    assert "place_object" in str(exc)
+
+
+class _DeadSocket:
+    """Connects, accepts the write, then goes away without replying."""
+
+    def __init__(self):
+        self.sent = b""
+
+    def settimeout(self, _timeout):
+        pass
+
+    def sendall(self, data):
+        self.sent += data
+
+    def recv(self, _n):
+        return b""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+def test_a_connect_failure_re_resolves_a_moved_port(monkeypatch):
+    from battlemap_mcp import bridge_client as bc
+    from battlemap_mcp.errors import BridgeUnavailableError
+
+    ports = iter([12345, 23456])
+    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
+    client = bc.BridgeClient(token="t")
+
+    tried: list[int] = []
+
+    def refuse(address, timeout=None):
+        tried.append(address[1])
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(bc.socket, "create_connection", refuse)
+    with pytest.raises(BridgeUnavailableError):
+        client.request("ping")
+    assert tried == [12345, 23456], "it must re-resolve and try the new port once"
+
+
+def test_a_failure_after_the_request_was_sent_is_never_replayed(monkeypatch):
+    from battlemap_mcp import bridge_client as bc
+    from battlemap_mcp.errors import BridgeUnavailableError
+
+    resolves: list[int] = []
+
+    def resolve():
+        resolves.append(1)
+        return 12345
+
+    monkeypatch.setattr(bc, "_resolve_port", resolve)
+    client = bc.BridgeClient(token="t")
+    connects: list[int] = []
+
+    def connect(address, timeout=None):
+        connects.append(address[1])
+        return _DeadSocket()
+
+    monkeypatch.setattr(bc.socket, "create_connection", connect)
+    with pytest.raises(BridgeUnavailableError):
+        client.request("place_object", asset="x.png")
+    assert len(connects) == 1, "a command already on the wire must not be sent twice"
+
+
+class _SocketThatFailsAfterSending:
+    """Handshakes successfully, accepts the command, then fails on the reply.
+
+    Protocol 24 puts a challenge round trip in front of every command, so a
+    fake that fails on the first recv never lets the command out — which is a
+    different scenario (see the handshake-failure test below). This one answers
+    hello correctly with token "t" so the command really does reach the wire.
+    """
+
+    def __init__(self, failure):
+        self.failure = failure
+        self.sent = b""
+        self._replies: list[bytes] = []
+
+    def settimeout(self, _timeout):
+        pass
+
+    def sendall(self, data):
+        import hashlib
+        import hmac
+        import json
+
+        self.sent += data
+        for line in data.split(b"\n"):
+            if not line:
+                continue
+            request = json.loads(line)
+            if request.get("cmd") != "hello":
+                continue
+            server_nonce = "b" * 32
+            message = f"dd-mcp/25|server|{request['nonce']}|{server_nonce}"
+            proof = hmac.new(b"t", message.encode(), hashlib.sha256).hexdigest()
+            self._replies.append(
+                json.dumps(
+                    {"ok": True, "result": {"protocol": 25, "nonce": server_nonce, "proof": proof}}
+                ).encode()
+                + b"\n"
+            )
+
+    def recv(self, _n):
+        if self._replies:
+            return self._replies.pop(0)
+        raise self.failure
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError("timed out"), ConnectionResetError("reset by peer"), OSError("broken pipe")],
+    ids=["timeout", "reset", "oserror"],
+)
+def test_a_mutation_is_never_replayed_when_the_reply_fails(monkeypatch, failure):
+    """The connect and the conversation were wrapped in ONE `except OSError`, so
+    a recv timeout looked like a connect failure, the port was re-resolved and
+    the command was SENT AGAIN. place_object ran twice."""
+    from battlemap_mcp import bridge_client as bc
+    from battlemap_mcp.errors import BridgeUnavailableError
+
+    ports = iter([12345, 23456])
+    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
+    client = bc.BridgeClient(token="t")
+    sockets: list[_SocketThatFailsAfterSending] = []
+
+    def connect(_address, timeout=None):
+        sockets.append(_SocketThatFailsAfterSending(failure))
+        return sockets[-1]
+
+    monkeypatch.setattr(bc.socket, "create_connection", connect)
+    with pytest.raises(BridgeUnavailableError) as excinfo:
+        client.request("place_object", asset="barrel.png", x=1, y=2)
+
+    assert len(sockets) == 1, "the request must not be sent a second time"
+    sent_once = sum(1 for sock in sockets if b"place_object" in sock.sent)
+    assert sent_once == 1
+    assert excinfo.value.last_command is not None, (
+        "a failure after sending must carry last_command; that is what stops the replay"
+    )
+    assert "token" not in excinfo.value.last_command, "protocol 24 sends no token"
+
+
+def test_a_handshake_failure_is_safe_to_retry(monkeypatch):
+    """The mirror of the test above. If the connection dies during the
+    challenge, the command never went out, so re-resolving the port and trying
+    again cannot run a mutation twice — and must not be forbidden as if it
+    could."""
+    from battlemap_mcp import bridge_client as bc
+    from battlemap_mcp.errors import BridgeUnavailableError
+
+    ports = iter([12345, 23456])
+    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
+    client = bc.BridgeClient(token="t")
+    sockets: list[_SocketThatFailsAfterSending] = []
+
+    class _DiesDuringHandshake(_SocketThatFailsAfterSending):
+        def sendall(self, data):
+            self.sent += data  # never answers hello
+
+    def connect(_address, timeout=None):
+        sockets.append(_DiesDuringHandshake(ConnectionResetError("reset")))
+        return sockets[-1]
+
+    monkeypatch.setattr(bc.socket, "create_connection", connect)
+    with pytest.raises(BridgeUnavailableError, match="never sent"):
+        client.request("place_object", asset="barrel.png", x=1, y=2)
+
+    assert len(sockets) == 2, "a failure before the command was sent should retry"
+    assert not any(b"place_object" in sock.sent for sock in sockets), (
+        "the mutation must never reach the wire when the handshake failed"
+    )
+
+
+def test_a_failure_while_sending_is_also_never_replayed(monkeypatch):
+    from battlemap_mcp import bridge_client as bc
+    from battlemap_mcp.errors import BridgeUnavailableError
+
+    # Two different ports, so the old code WOULD have re-resolved and retried:
+    # pinning one port hides the bug, because the retry is skipped when the
+    # re-resolved port is unchanged.
+    ports = iter([12345, 23456])
+    monkeypatch.setattr(bc, "_resolve_port", lambda: next(ports))
+    client = bc.BridgeClient(token="t")
+    attempts = []
+
+    class _RefusesTheWrite(_SocketThatFailsAfterSending):
+        """Completes the challenge, then refuses the write that carries the
+        command — which is the write whose outcome is unknowable."""
+
+        def sendall(self, data):
+            if b'"hello"' in data:
+                super().sendall(data)
+                return
+            raise BrokenPipeError("gone")
+
+    def connect(_address, timeout=None):
+        attempts.append(1)
+        return _RefusesTheWrite(OSError("unused"))
+
+    monkeypatch.setattr(bc.socket, "create_connection", connect)
+    with pytest.raises(BridgeUnavailableError):
+        client.request("delete_element", id=7)
+    assert len(attempts) == 1

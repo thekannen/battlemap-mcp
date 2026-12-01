@@ -8,6 +8,8 @@ from __future__ import annotations
 import pathlib
 import re
 
+from check_gdscript import _mask
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MOD = ROOT / "mod/battlemap-mcp-bridge/scripts/tools/mcp_bridge.gd"
 
@@ -48,16 +50,66 @@ DELIBERATE = {
 }
 
 
+# Disable() however it is spelled: called, or called by name.
+BARE_DISABLE = (
+    r"""\.Disable\s*\(\s*\)|\bcall(?:v|_deferred)?\(\s*["']Disable["']"""
+    r"""|\bfuncref\(\s*\w+\s*,\s*["']Disable["']"""
+)
+_ENABLE = r"\.Enable\(\)|(?<!func )\b_enable_tool\("
+_DISABLE = rf"{BARE_DISABLE}|(?<!func )\b_release_tool(?:_named)?\("
+
+
+def early_returns(masked: str) -> list[str]:
+    """Returns between an enable and the first release that leave the tool on."""
+    enable = re.search(_ENABLE, masked)
+    if not enable:
+        return []
+    release = re.compile(_DISABLE).search(masked, enable.end())
+    if not release:
+        return []
+    return [
+        line.strip()
+        for line in masked[enable.end() : release.start()].split("\n")[:-1]
+        if re.search(r"\breturn\b", line)
+    ]
+
+
+def release_is_guarded(masked: str) -> bool:
+    """_release_tool returns before its Disable when the UI holds the tool."""
+    disable = re.search(r"\.Disable\(", masked)
+    guard = re.search(r"\bif was_active\s*:\s*return\b", masked)
+    return disable is None or (guard is not None and guard.end() < disable.start())
+
+
 def main() -> int:
     src = MOD.read_text(encoding="utf-8")
     rows = []
+    raw = []
+    offset = 1
     for block in re.split(r"\n(?=func )", src):
-        m = re.match(r"func (_\w+)", block)
-        if not m:
+        first_line, offset = offset, offset + block.count("\n") + 1
+        code, masked = _mask(block, strings=False), _mask(block)
+        m = re.match(r"func (\w+)", block)
+        name = m.group(1) if m else ""
+
+        # A bare Disable() outside _release_tool is the crash, not a style point.
+        if name != "_release_tool":
+            for found in re.finditer(BARE_DISABLE, code):
+                line = first_line + code.count("\n", 0, found.start())
+                raw.append((line, src.split("\n")[line - 1].strip()))
+        elif not release_is_guarded(masked):
+            line = first_line
+            raw.append((line, "_release_tool must return when was_active, before Disable()"))
+
+        if not name or name.startswith("_debug_"):
             continue
-        name = m.group(1)
-        tools = sorted(set(re.findall(r'Tools\["(\w+)"\]', block)))
-        if not tools or name.startswith("_debug_"):
+        tools = sorted(set(re.findall(r'Tools\["(\w+)"\]', code)))
+        # A tool fetched by .get or by a variable matters once it is enabled.
+        # The one ActiveToolName names is the UI's own, which must stay enabled.
+        if not tools and re.search(_ENABLE, masked) and "ActiveToolName" not in masked:
+            if re.search(r"\bTools(?:\[|\.get\()", masked):
+                tools = ["a tool fetched at run time"]
+        if not tools:
             continue
         # Match the CALL, not the substring. "Enable" also matches
         # EnableTransformBox, which is how _select_elements passed this check
@@ -66,32 +118,18 @@ def main() -> int:
         # _enable_tool/_release_tool ARE the Enable/Disable pair: they wrap the
         # engine calls so the "is the UI still holding this tool?" rule lives in
         # one place. Count them as such.
-        has_enable = re.search(r"\.Enable\(\)", block) is not None or "_enable_tool(" in block
-        has_disable = (
-            re.search(r"\.Disable\(\)", block) is not None
-            or "_release_tool(" in block
-            or "_release_tool_named(" in block
-        )
-        if has_enable and has_disable:
-            continue
+        has_enable = re.search(_ENABLE, masked) is not None
+        has_disable = re.search(_DISABLE, code) is not None
         if name in DELIBERATE:
             continue
-        rows.append((name, tools, has_enable, has_disable))
+        if has_enable and has_disable:
+            left_on = early_returns(masked)
+            if left_on:
+                rows.append((name, tools, "returns before releasing the tool"))
+            continue
+        state = "no Enable()" if not has_enable else "no Disable() — leaves the tool active"
+        rows.append((name, tools, state))
 
-    # A bare Disable() outside _release_tool is the crash, not a style point.
-    raw = []
-    for i, line in enumerate(src.splitlines(), 1):
-        if re.search(r"\.Disable\(\)", line) and "func _release_tool" not in line:
-            raw.append((i, line.strip()))
-    # _release_tool's own body is the one place allowed to call it.
-    body = src.split("func _release_tool(editor_tool, was_active : bool) -> void:", 1)
-    allowed = set()
-    if len(body) == 2:
-        offset = body[0].count("\n") + 1
-        for j, line in enumerate(body[1].splitlines()[:8], offset):
-            if ".Disable()" in line:
-                allowed.add(j)
-    raw = [r for r in raw if r[0] not in allowed]
     for lineno, text in raw:
         print(f"{MOD.name}:{lineno}: bare Disable() — use _release_tool: {text}")
     if raw:
@@ -102,8 +140,7 @@ def main() -> int:
         )
         return 1
 
-    for name, tools, en, _dis in rows:
-        state = "no Enable()" if not en else "no Disable() — leaves the tool active"
+    for name, tools, state in rows:
         print(f"{MOD.name}: {name} drives {','.join(tools)} — {state}")
     if rows:
         print(

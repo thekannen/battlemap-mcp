@@ -120,7 +120,6 @@ def test_tiny_slivers_are_not_reported_as_rooms():
 
 
 def test_a_reversed_door_and_window_are_flagged_for_the_vtt():
-    """Runtime behavior and validation."""
     from battlemap_mcp.floorplan import portal_role, vtt_closed
 
     walls = [room(1, 0, 0, 1024, 1024)]
@@ -155,3 +154,57 @@ def test_add_portal_picks_closed_from_the_asset(monkeypatch):
     assert door_reply["closed_from"] == "asset (door)"
     assert window_reply["closed_from"] == "asset (window)"
     assert "closed_from" not in forced
+
+
+# --- rooms on the map's own edge ---------------------------------------
+#
+# A wall exactly on x == width or y == height falls in grid column `columns`
+# (or row `rows`), one past the last cell. It used to be dropped, so the room
+# leaked into the border and read as exterior.
+
+
+def test_a_room_filling_the_whole_map_is_a_room():
+    """build_room(rect=[0, 0, W, H]): the one-room dungeon."""
+    width, height = MAP
+    report = analyse(MAP, [room(1, 0, 0, width, height)], [door(9, width / 2, height)])
+    assert report["region_count"] == 1
+    assert report["findings"]["portals_not_in_a_wall"] == []
+    assert report["findings"]["portals_to_nowhere"] == []
+    assert report["findings"]["exterior_openings"] == [9]
+    assert report["regions"][0]["reachable_from_exterior"] is True
+    assert report["ok"] is True
+
+
+def test_a_door_on_the_left_map_edge_leads_outside():
+    """The near edge was always painted, but its door had no outside side."""
+    _, height = MAP
+    report = analyse(MAP, [room(1, 0, 512, 2048, 2048)], [door(9, 0, 1280)])
+    assert report["region_count"] == 1
+    assert report["findings"]["exterior_openings"] == [9]
+    assert report["ok"] is True
+
+
+def test_a_room_against_the_right_and_bottom_edges_is_a_room():
+    width, height = MAP
+    report = analyse(MAP, [room(1, 2048, 1024, width, height)], [door(9, 2048, 2048)])
+    assert report["region_count"] == 1
+    region = report["regions"][0]
+    assert region["bounds"][2] <= width and region["bounds"][3] <= height
+    assert report["findings"]["exterior_openings"] == [9]
+    assert report["ok"] is True
+
+
+def test_a_sealed_room_on_the_map_edge_is_still_sealed():
+    width, height = MAP
+    report = analyse(MAP, [room(1, 0, 0, width, height)], [])
+    assert report["region_count"] == 1
+    assert report["findings"]["sealed_regions"] == [report["regions"][0]["id"]]
+    assert report["ok"] is False
+
+
+def test_structure_cells_covers_a_whole_map_room():
+    from battlemap_mcp.floorplan import structure_cells
+
+    width, height = MAP
+    inside, columns, rows = structure_cells(MAP, [room(1, 0, 0, width, height)])
+    assert len(inside) == columns * rows
