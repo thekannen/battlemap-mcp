@@ -1,4 +1,4 @@
-# battlemap-mcp
+# battlemap-mcp: a Dungeondraft MCP server
 
 An AI collaborator for your Dungeondraft maps: a local bridge that lets your AI assistant (Claude Desktop, Claude Code, Codex, OpenCode, or any other MCP client) build, inspect, and refine the map you have open, using assets you already own.
 
