@@ -31,7 +31,7 @@ authors = [{ name = "thekannen" }]
 # pip or uvx install there would try to compile it: held below 49 there, 50 or
 # newer elsewhere, the same split as the companion's packaging/constraints.txt.
 dependencies = [
-    "mcp>=2.2,<2.3",
+    "mcp>=2.2,<2.4",
     "pydantic>=2",
     "Pillow>=13.0,<14",
     "cryptography>=48,<49; sys_platform == 'darwin' and platform_machine == 'x86_64'",
