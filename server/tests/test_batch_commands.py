@@ -236,3 +236,54 @@ def test_objects_and_file_are_exclusive(calls, tmp_path):
 def test_inline_batches_keep_their_cap_of_100(calls):
     with pytest.raises(ValidationError, match="past the 100"):
         server.place_objects([{"asset": "res://a.png"}] * 101)
+
+
+def test_defaults_fill_every_entry(calls):
+    server.place_objects(
+        [{"asset": "res://a.png"}, {"asset": "res://b.png", "color": "#ff0000"}],
+        defaults={"color": "#5c6b73", "layer": 200},
+    )
+    sent = calls[0][1]["objects"]
+    assert [o["color"] for o in sent] == ["#5c6b73", "#ff0000"]
+    assert all(o["layer"] == 200 for o in sent)
+
+
+def test_defaults_lose_to_fields_set_on_a_model_entry(calls):
+    server.place_objects(
+        [
+            server.PlacedObject(asset="res://a.png"),
+            server.PlacedObject(asset="res://a.png", layer=300),
+        ],
+        defaults={"layer": 200},
+    )
+    assert [o["layer"] for o in calls[0][1]["objects"]] == [200, 300]
+
+
+def test_a_file_may_carry_defaults_and_the_argument_wins(calls, tmp_path):
+    path = _write(
+        tmp_path,
+        {"defaults": {"color": "#111111", "layer": 200}, "objects": [{"asset": "res://a.png"}]},
+    )
+    server.place_objects(file=path, defaults={"color": "#222222"})
+    [entry] = calls[0][1]["objects"]
+    assert entry["color"] == "#222222" and entry["layer"] == 200
+
+
+def test_file_defaults_must_be_an_object(calls, tmp_path):
+    path = _write(tmp_path, {"defaults": [1], "objects": [{"asset": "res://a.png"}]})
+    with pytest.raises(ValidationError, match="defaults"):
+        server.place_objects(file=path)
+    assert calls == []
+
+
+@pytest.mark.parametrize(("key", "value"), [("asset", "res://b.png"), ("x", 5), ("y", 5)])
+def test_defaults_may_not_set_per_entry_fields(calls, key, value):
+    with pytest.raises(ValidationError, match=f"defaults may not set {key}"):
+        server.place_objects([{"asset": "res://a.png"}], defaults={key: value})
+    assert calls == []
+
+
+def test_a_bad_default_is_reported_on_the_entry(calls):
+    with pytest.raises(ValidationError, match=r"objects\[0\]"):
+        server.place_objects([{"asset": "res://a.png"}], defaults={"layer": 150})
+    assert calls == []

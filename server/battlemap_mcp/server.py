@@ -2844,6 +2844,7 @@ def place_objects(
     objects: Annotated[list[PlacedObject] | None, Field(max_length=BATCH_LIMIT)] = None,
     file: str = "",
     snap: str = "",
+    defaults: dict | None = None,
 ) -> dict:
     """Place many objects at chosen positions in ONE call and ONE undo step.
 
@@ -2864,6 +2865,11 @@ def place_objects(
       of entries into the call. The reply is compact: `placed`, `id_ranges`
       ([first, last] runs of ids) and `colorable_without_color`.
 
+    defaults: fields every entry gets unless it sets them itself, such as
+      {"color": "#5c6b73", "layer": 200}; not asset, x or y. A file may carry
+      its own as {"defaults": {...}, "objects": [...]}; this argument wins
+      over the file's, key by key.
+
     Returns `objects`: one {id, position, layer} per entry, in the order you
     passed them (with `light_id` for an entry that has a `light`), plus `ids`.
     Entries placed from a colourable asset with no color are listed in the
@@ -2879,8 +2885,9 @@ def place_objects(
     """
     if file and objects:
         raise ValidationError("give objects or file, not both")
+    file_defaults: dict = {}
     if file:
-        entries: list = _batch_file(file)
+        entries, file_defaults = _batch_file(file)
         limit = FILE_BATCH_LIMIT
     else:
         entries = list(objects or [])
@@ -2892,6 +2899,7 @@ def place_objects(
             f"{len(entries)} objects is past the {limit} one call places; "
             "split it, or use scatter_objects for incidental detail"
         )
+    entries = _merged_entries(entries, {**file_defaults, **(defaults or {})})
     items = [_batch_params(entry, f"objects[{index}]") for index, entry in enumerate(entries)]
     grid, snap_info = _snap_grid(snap)
     for item in items:
@@ -2931,8 +2939,32 @@ def _wsl_hint(file: str) -> str:
     )
 
 
-def _batch_file(file: str) -> list:
-    """The entries of a place_objects batch file, or a ValidationError saying why not."""
+_PER_ENTRY_FIELDS = ("asset", "x", "y")
+
+
+def _merged_entries(entries: list, defaults: dict) -> list:
+    """Each entry laid over `defaults`; fields an entry sets itself win.
+
+    A PlacedObject counts only the fields its caller set, so a model's own
+    defaults (layer 100, no color) never override `defaults`. Anything that is
+    neither a dict nor a PlacedObject passes through for _batch_params to refuse.
+    """
+    for key in _PER_ENTRY_FIELDS:
+        if key in defaults:
+            raise ValidationError(f"defaults may not set {key}: give asset, x and y on each entry")
+    if not defaults:
+        return entries
+    merged: list = []
+    for entry in entries:
+        if isinstance(entry, PlacedObject):
+            entry = entry.model_dump(exclude_unset=True)
+        merged.append({**defaults, **entry} if isinstance(entry, dict) else entry)
+    return merged
+
+
+def _batch_file(file: str) -> tuple[list, dict]:
+    """A place_objects batch file's entries and its defaults ({} when it has none),
+    or a ValidationError saying why not."""
     path = Path(file)
     if not path.is_absolute():
         raise ValidationError("file must be an absolute path to a .json file" + _wsl_hint(file))
@@ -2948,11 +2980,15 @@ def _batch_file(file: str) -> list:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValidationError(f"{file} is not readable JSON: {exc}") from exc
+    file_defaults: object = {}
     if isinstance(data, dict):
+        file_defaults = data.get("defaults", {})
         data = data.get("objects")
     if not isinstance(data, list):
         raise ValidationError(f'{file} must hold a list of entries, or {{"objects": [...]}}')
-    return data
+    if not isinstance(file_defaults, dict):
+        raise ValidationError(f"{file}: defaults must be an object of entry fields")
+    return data, file_defaults
 
 
 def _batch_params(entry: object, where: str) -> dict:
