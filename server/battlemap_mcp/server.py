@@ -2968,7 +2968,16 @@ def _check_entries(entries: list, snap: str) -> dict:
     for item in items:
         if "x" in item and "y" in item:
             item["x"], item["y"] = _snap_xy(grid, item["x"], item["y"])
-    checked = bridge.request("check_objects", objects=items) if items else None
+    try:
+        checked = bridge.request("check_objects", objects=items) if items else None
+    except BridgeCommandError as exc:
+        if not str(exc).startswith("unknown cmd"):
+            raise
+        raise BridgeCommandError(
+            "The Dungeondraft bridge predates dry_run, so it could not check the batch; "
+            "nothing was placed. Install the bridge from this companion "
+            "(install_dungeondraft_bridge) and restart Dungeondraft."
+        ) from exc
     return _with_snap(_dry_run_reply(problems, kept, checked), snap_info)
 
 
@@ -3009,6 +3018,10 @@ def _merged_entries(entries: list, defaults: dict) -> list:
     for key in _PER_ENTRY_FIELDS:
         if key in defaults:
             raise ValidationError(f"defaults may not set {key}: give asset, x and y on each entry")
+    for key in defaults:
+        if key not in PlacedObject.model_fields:
+            fields = ", ".join(f for f in PlacedObject.model_fields if f not in _PER_ENTRY_FIELDS)
+            raise ValidationError(f"defaults has no field {key!r}; it may set {fields}")
     if not defaults:
         return entries
     merged: list = []

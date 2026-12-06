@@ -14,7 +14,7 @@ import pytest
 from mcp.client import Client
 
 from battlemap_mcp import server
-from battlemap_mcp.errors import ValidationError
+from battlemap_mcp.errors import BridgeCommandError, ValidationError
 
 
 @pytest.fixture
@@ -368,3 +368,18 @@ def test_without_dry_run_nothing_changes(calls):
     server.place_objects([{"asset": "res://a.png"}])
     [(command, params)] = calls
     assert command == "place_objects" and set(params) == {"objects"}
+
+
+def test_an_unknown_default_is_refused_by_name(calls):
+    with pytest.raises(ValidationError, match="defaults has no field 'colour'"):
+        server.place_objects([{"asset": "res://a.png"}] * 3, defaults={"colour": "#111111"})
+    assert calls == []
+
+
+def test_a_bridge_without_check_objects_says_what_to_do(monkeypatch):
+    def request(command, **params):
+        raise BridgeCommandError(f"unknown cmd: {command}")
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    with pytest.raises(BridgeCommandError, match="nothing was placed.*restart Dungeondraft"):
+        server.place_objects([{"asset": "res://a.png"}], dry_run=True)
