@@ -65,7 +65,7 @@ The following is the public MCP tool surface; the companion may perform several 
 | `get_element` | `id` |
 | `list_levels` | — |
 | `place_object` | `asset`, `x`, `y`, `scale`, `rotation`, `sorting`, `layer`, `color`, `modulate`, `block_light`, `snap`, `light` |
-| `place_objects` | `objects`, `file`, `snap`, `defaults` |
+| `place_objects` | `objects`, `file`, `snap`, `defaults`, `dry_run` |
 | `draw_wall` | `points`, `asset`, `loop`, `shadow`, `type`, `joint`, `color`, `snap` |
 | `merge_walls` | `ids` |
 | `draw_path` | `points`, `asset`, `layer`, `sorting`, `smoothness`, `width`, `fade_in`, `fade_out`, `grow`, `shrink`, `snap` |

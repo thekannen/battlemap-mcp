@@ -2845,6 +2845,7 @@ def place_objects(
     file: str = "",
     snap: str = "",
     defaults: dict | None = None,
+    dry_run: bool = False,
 ) -> dict:
     """Place many objects at chosen positions in ONE call and ONE undo step.
 
@@ -2865,10 +2866,12 @@ def place_objects(
       of entries into the call. The reply is compact: `placed`, `id_ranges`
       ([first, last] runs of ids) and `colorable_without_color`.
 
-    defaults: fields every entry gets unless it sets them itself, such as
-      {"color": "#5c6b73", "layer": 200}; not asset, x or y. A file may carry
-      its own as {"defaults": {...}, "objects": [...]}; this argument wins
-      over the file's, key by key.
+    defaults: fields for every entry that does not set them, e.g.
+      {"color": "#5c6b73"}; not asset, x or y. A file may hold its own beside
+      "objects"; this argument wins.
+
+    dry_run: place nothing; report every bad entry, not just the first:
+      would_place, problems (first 20), problem_count, out_of_bounds.
 
     Returns `objects`: one {id, position, layer} per entry, in the order you
     passed them (with `light_id` for an entry that has a `light`), plus `ids`.
@@ -2900,6 +2903,8 @@ def place_objects(
             "split it, or use scatter_objects for incidental detail"
         )
     entries = _merged_entries(entries, {**file_defaults, **(defaults or {})})
+    if dry_run:
+        return _check_entries(entries, snap)
     items = [_batch_params(entry, f"objects[{index}]") for index, entry in enumerate(entries)]
     grid, snap_info = _snap_grid(snap)
     for item in items:
@@ -2937,6 +2942,58 @@ def _wsl_hint(file: str) -> str:
         f". This server runs on Linux or macOS, where {file} is not a path; "
         f"if it runs under WSL, the same file is /mnt/{match.group(1).lower()}/{rest}"
     )
+
+
+DRY_RUN_PROBLEMS_SHOWN = 20
+
+
+def _check_entries(entries: list, snap: str) -> dict:
+    """place_objects(dry_run=True): every problem in the batch, placing nothing.
+
+    The bridge's check is a command of its own, check_objects, never a flag on
+    place_objects: a bridge too old to know it refuses the command, where it
+    would have ignored a flag and placed the batch.
+    """
+    problems: list[tuple[int, str]] = []
+    kept: list[int] = []
+    items: list[dict] = []
+    for index, entry in enumerate(entries):
+        try:
+            items.append(_batch_params(entry, f"objects[{index}]"))
+        except ValidationError as refused:
+            problems.append((index, str(refused)))
+            continue
+        kept.append(index)
+    grid, snap_info = _snap_grid(snap)
+    for item in items:
+        if "x" in item and "y" in item:
+            item["x"], item["y"] = _snap_xy(grid, item["x"], item["y"])
+    checked = bridge.request("check_objects", objects=items) if items else None
+    return _with_snap(_dry_run_reply(problems, kept, checked), snap_info)
+
+
+def _dry_run_reply(
+    server_problems: list[tuple[int, str]], kept: list[int], checked: dict | None
+) -> dict:
+    """One dry-run reply from the problems found here and the bridge's check.
+
+    The bridge saw only the entries in `kept`, so its index i is entry kept[i];
+    its `error` is the text that follows "objects[i]".
+    """
+    problems = list(server_problems)
+    refused: set[int] = set()
+    for found in (checked or {}).get("problems", []):
+        index = kept[int(found["index"])]
+        refused.add(index)
+        problems.append((index, f"objects[{index}]{found['error']}"))
+    problems.sort(key=lambda problem: problem[0])
+    return {
+        "dry_run": True,
+        "would_place": len(kept) - len(refused),
+        "problems": [message for _, message in problems[:DRY_RUN_PROBLEMS_SHOWN]],
+        "problem_count": len(problems),
+        "out_of_bounds": int((checked or {}).get("out_of_bounds", 0)),
+    }
 
 
 _PER_ENTRY_FIELDS = ("asset", "x", "y")

@@ -193,7 +193,7 @@ const LAYER_STEP := 100
 const SAFE_DURING_SAVE := [
 	"ping", "get_status", "set_verbose", "log_marker",
 	"list_asset_categories", "list_assets", "list_asset_packs", "list_elements", "get_composition_snapshot", "get_element",
-	"preview_assets", "theme_terms",
+	"preview_assets", "theme_terms", "check_objects",
 	"list_levels", "get_terrain", "get_save_directory",
 	"get_map_style", "get_cave",
 	"list_tool_controls", "list_prefabs", "get_camera", "get_recent_nodes",
@@ -2621,6 +2621,7 @@ func _safe_dispatch(req : Dictionary) -> Dictionary:
 		"set_animated_door": return _set_animated_door(req)
 		"place_object": return _place_object(req)
 		"place_objects": return _place_objects(req)
+		"check_objects": return _check_objects(req)
 		"merge_walls": return _merge_walls(req)
 		"draw_wall": return _draw_wall(req)
 		"draw_path": return _draw_path(req)
@@ -4659,6 +4660,60 @@ func _place_one_object(req : Dictionary) -> Dictionary:
 				% int(round(mask * 100.0))
 	return _ok(out)
 
+# Why one place_objects entry cannot be placed, or {} if it can. "error" is the
+# text that follows "objects[i]"; "tail" is what place_objects adds to it.
+# verdicts caches each asset's check across the batch.
+func _object_entry_problem(item, verdicts : Dictionary) -> Dictionary:
+	if typeof(item) != TYPE_DICTIONARY:
+		return { "error": " must be an object with at least an 'asset'", "tail": "" }
+	var tint_error = _refuse_modulate(item)
+	if tint_error != null:
+		return { "error": ": %s" % tint_error["error"], "tail": "" }
+	var asset = str(item.get("asset", ""))
+	if asset == "":
+		return { "error": " has no 'asset'", "tail": "" }
+	if not verdicts.has(asset):
+		verdicts[asset] = _objects_asset_problem(asset)
+	if verdicts[asset] != "":
+		return { "error": ": '%s' %s" % [asset, verdicts[asset]],
+			"tail": ", so nothing was placed. Take paths from list_assets(category='Objects')." }
+	if item.get("light", null) != null:
+		var bad_light = _bad_light_spec(item["light"])
+		if bad_light != "":
+			return { "error": ".light: %s" % bad_light, "tail": ", so nothing was placed" }
+	return {}
+
+# place_objects(dry_run=True): every entry's problem and how many lie off the
+# map, placing nothing. A command of its own, never a flag on place_objects, so
+# that a bridge too old to know it refuses instead of placing the batch.
+func _check_objects(req : Dictionary) -> Dictionary:
+	var items = req.get("objects", [])
+	if typeof(items) != TYPE_ARRAY or items.empty():
+		return _err("'objects' must be a non-empty array of {asset, x, y, ...} entries")
+	if items.size() > MAX_FILE_BATCH_ITEMS:
+		return _err("'objects' is capped at %d per call" % MAX_FILE_BATCH_ITEMS)
+	if Global.World.GetCurrentLevel() == null:
+		return _err("no map open")
+
+	var dims = Global.World.WoxelDimensions
+	var verdicts := {}
+	var problems := []
+	var off_map := 0
+	for i in range(items.size()):
+		var bad = _object_entry_problem(items[i], verdicts)
+		if not bad.empty():
+			problems.append({ "index": i, "error": bad["error"] })
+		var item = items[i]
+		if typeof(item) == TYPE_DICTIONARY and item.has("x") and item.has("y") \
+				and typeof(item["x"]) in [TYPE_INT, TYPE_REAL] \
+				and typeof(item["y"]) in [TYPE_INT, TYPE_REAL]:
+			var x = float(item["x"])
+			var y = float(item["y"])
+			if x < 0.0 or y < 0.0 or x > float(dims.x) or y > float(dims.y):
+				off_map += 1
+	return _ok({ "would_place": items.size() - problems.size(), "problems": problems,
+		"out_of_bounds": off_map })
+
 func _place_objects(req : Dictionary) -> Dictionary:
 	var items = req.get("objects", [])
 	if typeof(items) != TYPE_ARRAY or items.empty():
@@ -4672,24 +4727,9 @@ func _place_objects(req : Dictionary) -> Dictionary:
 
 	var verdicts := {}
 	for i in range(items.size()):
-		var item = items[i]
-		if typeof(item) != TYPE_DICTIONARY:
-			return _err("objects[%d] must be an object with at least an 'asset'" % i)
-		var tint_error = _refuse_modulate(item)
-		if tint_error != null:
-			return _err("objects[%d]: %s" % [i, tint_error["error"]])
-		var asset = str(item.get("asset", ""))
-		if asset == "":
-			return _err("objects[%d] has no 'asset'" % i)
-		if not verdicts.has(asset):
-			verdicts[asset] = _objects_asset_problem(asset)
-		if verdicts[asset] != "":
-			return _err(("objects[%d]: '%s' %s, so nothing was placed. Take paths " +
-				"from list_assets(category='Objects').") % [i, asset, verdicts[asset]])
-		if item.get("light", null) != null:
-			var bad_light = _bad_light_spec(item["light"])
-			if bad_light != "":
-				return _err("objects[%d].light: %s, so nothing was placed" % [i, bad_light])
+		var bad = _object_entry_problem(items[i], verdicts)
+		if not bad.empty():
+			return _err("objects[%d]%s%s" % [i, bad["error"], bad["tail"]])
 
 	var placed := []
 	for i in range(items.size()):
