@@ -55,6 +55,22 @@ def test_github_is_asked_at_most_once_a_day(state):
     assert len(calls) == 2
 
 
+def test_an_asked_for_check_ignores_the_cache_and_refreshes_it(state):
+    """A release published since the daily check must not be reported missing."""
+    now = datetime(2026, 12, 1, 13, tzinfo=UTC)
+    assert updates.latest(now, fetch=lambda: "1.4.3") == "1.4.3"
+    later = now + timedelta(hours=6)
+    assert updates.latest(later, fetch=lambda: "1.5.0", fresh=True) == "1.5.0"
+    assert updates.latest(later, fetch=lambda: pytest.fail("cached")) == "1.5.0"
+
+
+def test_an_asked_for_check_that_fails_keeps_the_cache(state):
+    now = datetime(2026, 12, 1, 13, tzinfo=UTC)
+    updates.latest(now, fetch=lambda: "1.4.3")
+    assert updates.latest(now, fetch=lambda: None, fresh=True) is None
+    assert json.loads(state.read_text())["latest"] == "1.4.3"
+
+
 def test_a_failed_check_is_silent_and_not_cached(state):
     assert updates.latest(fetch=lambda: None) is None
     assert not state.exists()

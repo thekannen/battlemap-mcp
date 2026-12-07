@@ -105,7 +105,7 @@ Use the Claude desktop extension or the Claude Code plugin: see [Install from Cl
 
 ### Platform limits
 
-- **Emoji on Windows.** A request containing an emoji, such as a text label, is refused and nothing runs, even though the error says the command may have run. Dungeondraft on Windows does not keep emoji in labels either.
+- **Emoji on Windows.** A request containing most emoji (such as 😀; any character outside Unicode's Basic Multilingual Plane), such as a text label, is refused and nothing runs, even though the error says the command may have run. Dungeondraft on Windows does not keep those characters in labels either. Symbols such as ⚔ or ★ go through, though the label's font may draw nothing for them.
 - **A pack's first load.** The first time Dungeondraft loads an asset pack, building its preview pictures can crash it (seen on Windows, macOS and Linux). Start it again and reopen the map; pictures already made are kept.
 
 See [Platform limits](https://knownframe.com/battlemap-mcp/docs/known-limitations/#platform-limits).

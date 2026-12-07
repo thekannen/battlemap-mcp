@@ -4,6 +4,46 @@ What changed in each release, written for the people using it. Versions cover
 the companion, the Dungeondraft mod and the map-making skills together; the
 wire protocol between them is versioned separately and is currently 25.
 
+## 1.5.1 — 2026-12-07
+
+**Check a big batch before placing it.** Thanks to Dan Bularzik,
+`place_objects` takes `defaults`, fields every entry shares (one palette's
+colour, a layer) given once instead of on every line, and a batch file can
+carry its own. With `dry_run` it places nothing and lists every entry that
+would fail, and how many lie off the map, where a real call stops at the
+first. A dry run needs this release's Dungeondraft mod; an older one says so
+and places nothing.
+
+**Edit text you already placed.** Your assistant can change a label's
+wording, size, colour or font, in one step that undo reverses. A font chosen
+when the text was added now sticks; before, it fell back to the default.
+
+**Reshape a wall without losing its doors.** Drag a corner or stretch a room
+by giving a wall new points: each door and window stays on its own stretch
+of wall, at the same place along it, and keeps working in a VTT export.
+
+**Rename, copy and reorder levels.** Levels can be renamed, cloned with
+everything on them, and put in a new order, and Dungeondraft's level menu
+follows.
+
+**VTT exports use Dungeondraft's own outlines.** A `.dd2vtt` export now
+traces objects the way Dungeondraft's own export does, rather than as boxes,
+and can ask Dungeondraft to write the whole file itself.
+
+**Tools explain themselves better.** Every tool now tells your AI app
+whether it only reads, changes the map, can remove or replace work, or
+reaches the internet (only the update tool does), so apps can ask before
+the risky ones. Every setting a tool takes now carries its own short
+description, with its units, range and default, and the tools that were
+least clear (terrain slots, levels, doors, selection, copying) say what
+they change, whether undo reverses them, and when to use another tool
+instead.
+
+**Asking to update checks now.** When you ask your assistant to update, or
+run `battlemap-mcp update`, it now asks GitHub straight away. Before, it
+could answer from the day's earlier check and say you had the latest
+version for up to a day after a release.
+
 ## 1.5.0 — 2026-12-01
 
 **Know where it came from.** `--version`, Check connection (`doctor`), the

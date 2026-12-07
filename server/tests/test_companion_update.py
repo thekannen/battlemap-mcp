@@ -27,11 +27,10 @@ from battlemap_mcp import (
 )
 from battlemap_mcp import signed_manifest as sm
 from tests.fake_release_server import fake_host
-from tests.signing_helpers import entry, manifest, new_key, signed
+from tests.signing_helpers import LATER, NEWER, entry, manifest, new_key, signed
 
 NOW = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
 LOCAL = safe_fetch.Source(allowed_hosts=frozenset({"127.0.0.1"}), insecure_localhost=True)
-NEWER = "1.5.1"
 # The real fetch, kept before stand_ins() replaces it with one pointed here.
 FETCH = update_staging.fetch_release_manifest
 # The real reader of the pointer, kept before the autouse fixture replaces it.
@@ -43,7 +42,7 @@ POINTER_STATUS = update_staging.pointer_status
 def isolated(monkeypatch, tmp_path):
     monkeypatch.setenv("BATTLEMAP_MCP_UPDATE_CHECK", "1")
     monkeypatch.setattr(sm, "floor_path", lambda: tmp_path / "floor.json")
-    monkeypatch.setattr(updates, "latest", lambda: NEWER)
+    monkeypatch.setattr(updates, "latest", lambda **_: NEWER)
     monkeypatch.setattr(updates, "install_channel", lambda *a, **k: "download")
     monkeypatch.setattr(update_staging, "stageable", lambda channel, **_: channel == "download")
     monkeypatch.setattr(update_staging, "pointer_status", lambda *a, **k: None)
@@ -192,7 +191,7 @@ def test_a_bad_manifest_is_refused_with_plain_words(key, change, expected):
             sm.raise_floor(sm.verify(*release_manifest(key, sequence=9), kind="release", now=NOW))
         fetch = hosted(host, key)
         raw, signature = release_manifest(
-            key, version="1.5.2" if change == "other_version" else NEWER
+            key, version=LATER if change == "other_version" else NEWER
         )
         if change == "tamper_manifest":
             raw = raw.replace(b'"sequence":7', b'"sequence":8')
@@ -270,14 +269,14 @@ def test_an_earlier_update_that_did_not_start_is_reported(key, monkeypatch):
     monkeypatch.setattr(
         update_staging,
         "pointer_status",
-        lambda *a, **k: {"version": "1.5.1", "state": "failed", "failure": "rolled_back"},
+        lambda *a, **k: {"version": NEWER, "state": "failed", "failure": "rolled_back"},
     )
-    monkeypatch.setattr(update_staging, "set_aside", lambda version, *a: version == "1.5.1")
+    monkeypatch.setattr(update_staging, "set_aside", lambda version, *a: version == NEWER)
     with fake_host() as host:
         reply = run(host, key, Recorder())
     assert reply["previous_attempt"] == (
-        "An earlier update to 1.5.1 was set aside because it did not finish starting "
-        "after three tries; this chat runs 1.5.0."
+        f"An earlier update to {NEWER} was set aside because it did not finish starting "
+        f"after three tries; this chat runs {__version__}."
     )
     assert reply["tell_user"].startswith(reply["previous_attempt"])
     # It is not offered again: staging it would be refused.
@@ -294,9 +293,9 @@ def test_a_copy_whose_files_went_is_not_said_to_have_failed_to_start(
     monkeypatch.setattr(
         update_staging,
         "pointer_status",
-        lambda *a, **k: {"version": "1.5.1", "state": "failed", "failure": failure},
+        lambda *a, **k: {"version": NEWER, "state": "failed", "failure": failure},
     )
-    monkeypatch.setattr(update_staging, "set_aside", lambda version, *a: version == "1.5.1")
+    monkeypatch.setattr(update_staging, "set_aside", lambda version, *a: version == NEWER)
     with fake_host() as host:
         reply = run(host, key, Recorder())
     # Refused as before; only the words changed.
@@ -358,19 +357,29 @@ def test_without_a_production_key_the_manual_steps_are_given(no_trusted_keys):
 
 def test_update_checks_off_means_no_request(key, monkeypatch):
     monkeypatch.setenv("BATTLEMAP_MCP_UPDATE_CHECK", "0")
-    monkeypatch.setattr(updates, "latest", lambda: pytest.fail("no request when off"))
+    monkeypatch.setattr(updates, "latest", lambda **_: pytest.fail("no request when off"))
     reply = companion_update.update(confirm=True)
     assert reply["state"] == "disabled"
     assert "Check for updates" in reply["tell_user"]
 
 
 def test_already_current(key, monkeypatch):
-    monkeypatch.setattr(updates, "latest", lambda: __version__)
+    monkeypatch.setattr(updates, "latest", lambda **_: __version__)
     assert companion_update.update()["state"] == "current"
 
 
+def test_asking_checks_now_and_the_yes_uses_what_it_showed(key, monkeypatch):
+    """The 24-hour cache is for the unasked notice; asking must see today's release."""
+    asked = []
+    monkeypatch.setattr(updates, "latest", lambda *, fresh=False: asked.append(fresh) or None)
+    companion_update.update()
+    companion_update.update_typed()
+    companion_update.update(confirm=True)
+    assert asked == [True, True, False]
+
+
 def test_no_answer_from_the_release_page(key, monkeypatch):
-    monkeypatch.setattr(updates, "latest", lambda: None)
+    monkeypatch.setattr(updates, "latest", lambda **_: None)
     assert companion_update.update()["state"] == "unavailable"
 
 
@@ -462,7 +471,7 @@ def panel_off(monkeypatch, tmp_path):
 
 def no_network(monkeypatch):
     """The seams every request goes through, each failing the test if reached."""
-    monkeypatch.setattr(updates, "latest", lambda: pytest.fail("no release check"))
+    monkeypatch.setattr(updates, "latest", lambda **_: pytest.fail("no release check"))
     monkeypatch.setattr(updates, "fetch_latest", lambda *a, **k: pytest.fail("no request"))
     monkeypatch.setattr(
         update_staging, "fetch_release_manifest", lambda *a, **k: pytest.fail("no manifest")

@@ -264,3 +264,52 @@ def test_every_batch_cap_is_in_the_schema(name, param, cap):
     arrays = [schema] if schema.get("type") == "array" else schema.get("anyOf", [])
     [array] = [branch for branch in arrays if branch.get("type") == "array"]
     assert array["maxItems"] == cap
+
+
+def _listed_tools():
+    async def run():
+        async with Client(server.mcp) as client:
+            return (await client.list_tools()).tools
+
+    return asyncio.run(run())
+
+
+def test_every_parameter_is_described_briefly():
+    """A model reads the schema first; a parameter with no description is guessed at."""
+    bad = {}
+    for tool in _listed_tools():
+        for name, prop in (tool.input_schema.get("properties") or {}).items():
+            text = str(prop.get("description") or "")
+            if not text.strip() or len(text) > 300:
+                bad[f"{tool.name}.{name}"] = len(text)
+    assert bad == {}, f"parameters with no description or one over 300 characters: {bad}"
+
+
+def test_every_tool_reaches_a_client_with_its_annotations():
+    """Clients and directories (Glama's scores, 2026-12-01) read these hints."""
+    tools = {t.name: t.annotations for t in _listed_tools()}
+    groups = (
+        server.READ_ONLY_TOOLS,
+        server.DESTRUCTIVE_TOOLS,
+        server.IDEMPOTENT_TOOLS,
+        server.ADDITIVE_TOOLS,
+    )
+    listed = set().union(*groups) | server._DECLARED_READ_ONLY
+    assert set(tools) == listed, "a group names a tool that does not exist"
+    for name, hints in tools.items():
+        assert hints is not None, name
+        read_only = name in server.READ_ONLY_TOOLS | server._DECLARED_READ_ONLY
+        assert hints.read_only_hint is read_only, name
+        if not hints.read_only_hint:
+            # The spec reads a missing destructiveHint as true.
+            assert hints.destructive_hint is (name in server.DESTRUCTIVE_TOOLS), name
+    assert tools["open_map"].destructive_hint is True
+    assert tools["get_status"].read_only_hint is True
+    assert tools["place_object"].destructive_hint is False
+    assert tools["update_companion"].open_world_hint is True
+    assert tools["search_pack_contents"].open_world_hint is False
+
+
+def test_an_unlisted_tool_cannot_be_registered():
+    with pytest.raises(RuntimeError, match="exactly one annotation group"):
+        server._annotations("brand_new_tool")

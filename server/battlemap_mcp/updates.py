@@ -76,13 +76,18 @@ def fetch_latest(timeout: float = TIMEOUT) -> str | None:
     return version if parse(version) else None
 
 
-def latest(now: datetime | None = None, *, fetch=fetch_latest) -> str | None:
-    """The latest version, from a cache younger than a day or from GitHub."""
+def latest(now: datetime | None = None, *, fetch=fetch_latest, fresh: bool = False) -> str | None:
+    """The latest version, from a cache younger than a day or from GitHub.
+
+    The cache keeps the unasked notice to one request a day. `fresh` is for a
+    user who asked to update: a release out since the last check must not be
+    reported as missing, so GitHub is asked now, and the cache is refreshed.
+    """
     now = now or datetime.now(UTC)
     path = cache_path()
     try:
         cached = json.loads(path.read_text(encoding="utf-8"))
-        if now - datetime.fromisoformat(cached["checked"]) < CHECK_INTERVAL:
+        if not fresh and now - datetime.fromisoformat(cached["checked"]) < CHECK_INTERVAL:
             return cached.get("latest")
     except (OSError, ValueError, KeyError, TypeError):
         pass

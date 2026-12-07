@@ -571,6 +571,19 @@ def split_wall(
     return [run for run in runs if any(p != run[0] for p in run)]
 
 
+def _blocker_boxes(blockers: list[dict[str, Any]]) -> list[list[dict[str, float]]]:
+    """Each light blocker's opaque box as a closed outline, in grid units."""
+    boxes = []
+    for blocker in blockers:
+        box = blocker.get("opaque_bounds") or blocker.get("bounds")
+        if not (isinstance(box, list) and len(box) == 4):
+            continue
+        x0, y0, x1, y1 = (float(v) for v in box)
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+        boxes.append([_grid(c) for c in corners])
+    return boxes
+
+
 def build(
     *,
     size_tiles: tuple[float, float],
@@ -581,12 +594,15 @@ def build(
     blockers: list[dict[str, Any]],
     ambient: str | None,
     image_png: bytes,
+    object_outlines: list[list[dict[str, float]]] | None = None,
 ) -> dict[str, Any]:
     """A Universal VTT export (format 0.3) from bridge reads, in grid units.
 
     walls: list_elements walls with points; portals: list_elements portals;
     lights: list_elements lights in editor units; blockers: objects with
-    block_light and opaque_bounds.
+    block_light and opaque_bounds. object_outlines: Dungeondraft's own
+    outlines of those objects, already in grid units; when given they are
+    written instead of the boxes drawn from `blockers`.
     """
     by_wall: dict[int, list[dict[str, Any]]] = {}
     for portal in portals:
@@ -638,14 +654,13 @@ def build(
         }
         for light in lights
     ]
-    objects_line_of_sight = []
-    for blocker in blockers:
-        box = blocker.get("opaque_bounds") or blocker.get("bounds")
-        if not (isinstance(box, list) and len(box) == 4):
-            continue
-        x0, y0, x1, y1 = (float(v) for v in box)
-        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
-        objects_line_of_sight.append([_grid(c) for c in corners])
+    if object_outlines is not None:
+        objects_line_of_sight = [
+            [{"x": float(p["x"]), "y": float(p["y"])} for p in outline]
+            for outline in object_outlines
+        ]
+    else:
+        objects_line_of_sight = _blocker_boxes(blockers)
     return {
         "format": 0.3,
         "resolution": {

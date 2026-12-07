@@ -35,6 +35,7 @@ import pydantic_core
 from mcp.server.mcpserver import Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import ValidationError as PydanticValidationError
 
@@ -387,7 +388,172 @@ def one_map(fn: _Tool) -> _Tool:
     return kept  # type: ignore[return-value]
 
 
-def tool() -> Callable[[_Tool], _Tool]:
+# MCP tool annotations (readOnlyHint, destructiveHint, idempotentHint,
+# openWorldHint). Clients and directories read them: Glama's tool scores
+# (2026-12-01) marked every tool down for having none. Every tool is in
+# exactly one group; registering an unlisted tool fails at import. A tool that
+# never ships names itself read-only at its own decorator, `@tool(read_only=True)`,
+# so the public export, which removes it, has no name left to strip here.
+# Read-only: changes nothing in Dungeondraft, the map or the user's files
+# (log lines and the server's own caches aside).
+READ_ONLY_TOOLS = frozenset(
+    {
+        "get_camera",
+        "get_cave",
+        "get_composition_snapshot",
+        "get_element",
+        "get_export",
+        "get_map_style",
+        "get_operation",
+        "get_recent_nodes",
+        "get_save_directory",
+        "get_skill",
+        "get_snap_settings",
+        "get_status",
+        "get_terrain",
+        "get_tool_layer",
+        "inspect_dungeondraft_installation",
+        "inspect_map_file",
+        "list_asset_categories",
+        "list_asset_packs",
+        "list_assets",
+        "list_checkpoints",
+        "list_elements",
+        "list_levels",
+        "list_prefabs",
+        "list_tool_controls",
+        "ping",
+        "preview_assets",
+        "sample_colors",
+        "search_pack_contents",
+        "validate_floorplan",
+        "validate_placements",
+        "validate_scene",
+    }
+)
+# Destructive: can remove or replace existing work or files (elements, levels,
+# painted ground, a map file, the installed mod), or discard unsaved edits.
+DESTRUCTIVE_TOOLS = frozenset(
+    {
+        "clear_captures",
+        "clear_caves",
+        "crop_map",
+        "delete_element",
+        "delete_elements",
+        "delete_level",
+        "export_dd2vtt",
+        "fill_terrain",
+        "generate_dungeon",
+        "import_dd2vtt",
+        "install_dungeondraft_bridge",
+        "merge_walls",
+        "open_map",
+        "repair_terrain",
+        "rollback_checkpoint",
+        "save_map",
+        "set_map_size",
+        "tool_action",
+    }
+)
+# Setters: change state, but the same call twice leaves it as the first did.
+IDEMPOTENT_TOOLS = frozenset(
+    {
+        "checkpoint",
+        "clear_selection",
+        "fit_elements",
+        "focus_element",
+        "generator_options",
+        "modify_object",
+        "move_element",
+        "rename_level",
+        "reorder_levels",
+        "reshape_wall",
+        "select_elements",
+        "select_tool",
+        "set_ambient_light",
+        "set_animated_door",
+        "set_camera",
+        "set_cave_entrance",
+        "set_grid",
+        "set_level",
+        "set_map_style",
+        "set_save_directory",
+        "set_soft_shadow",
+        "set_terrain_blending",
+        "set_terrain_slot",
+        "set_tool_layer",
+        "set_tool_option",
+        "set_trace_image",
+        "set_verbose",
+        "set_water_style",
+    }
+)
+# Everything else adds to the map or writes new files without replacing work:
+# placing, drawing, painting, undo/redo, captures, imports of images.
+ADDITIVE_TOOLS = frozenset(
+    {
+        "add_floor",
+        "add_level",
+        "clone_level",
+        "add_light",
+        "add_portal",
+        "add_roof",
+        "add_text",
+        "add_water",
+        "arrange_objects",
+        "build_room",
+        "create_image_pack",
+        "dig_cave",
+        "draw_path",
+        "draw_wall",
+        "duplicate_object",
+        "export_map",
+        "fill_region",
+        "import_image",
+        "log_marker",
+        "move_elements",
+        "paint_material",
+        "paint_path",
+        "paint_terrain",
+        "place_object",
+        "place_objects",
+        "place_pattern",
+        "place_prefab",
+        "prepare_map_with_packs",
+        "redo",
+        "scatter_objects",
+        "screenshot",
+        "undo",
+        "update_companion",
+    }
+)
+# Only update_companion reaches beyond this computer (GitHub's releases).
+OPEN_WORLD_TOOLS = frozenset({"update_companion"})
+
+
+def _annotations(name: str) -> ToolAnnotations:
+    """The MCP hints for one tool, from the groups above."""
+    groups = [
+        group
+        for group in (READ_ONLY_TOOLS, DESTRUCTIVE_TOOLS, IDEMPOTENT_TOOLS, ADDITIVE_TOOLS)
+        if name in group
+    ]
+    if len(groups) != 1:
+        raise RuntimeError(f"tool {name!r} must be in exactly one annotation group")
+    read_only = name in READ_ONLY_TOOLS
+    return ToolAnnotations(
+        read_only_hint=read_only,
+        destructive_hint=None if read_only else name in DESTRUCTIVE_TOOLS,
+        idempotent_hint=read_only or name in IDEMPOTENT_TOOLS,
+        open_world_hint=name in OPEN_WORLD_TOOLS,
+    )
+
+
+# Tools that declared themselves read-only at their decorator.
+_DECLARED_READ_ONLY: set[str] = set()
+
+
+def tool(*, read_only: bool = False) -> Callable[[_Tool], _Tool]:
     """Register a tool, returning the function itself unchanged.
 
     Python callers and tests keep getting dicts; only the MCP boundary sees
@@ -414,7 +580,14 @@ def tool() -> Callable[[_Tool], _Tool]:
                     _result_size(row, sent)
                 return sent
 
-        mcp.add_tool(for_the_model, structured_output=False)
+        if read_only:
+            _DECLARED_READ_ONLY.add(fn.__name__)
+            hints = ToolAnnotations(
+                read_only_hint=True, idempotent_hint=True, open_world_hint=False
+            )
+        else:
+            hints = _annotations(fn.__name__)
+        mcp.add_tool(for_the_model, annotations=hints, structured_output=False)
         _TOOL_ARGUMENTS[fn.__name__] = frozenset(inspect.signature(fn).parameters)
         return fn
 
@@ -424,7 +597,7 @@ def tool() -> Callable[[_Tool], _Tool]:
 # Every name the server asks the bridge to write. A capture path is only read
 # when it is one of these, directly inside the output directory.
 _CAPTURE_NAME = re.compile(
-    r"(?:screenshot-[0-9a-f]{32}\.png|export-[0-9a-f]{32}\.(?:png|jpg|jpeg|webp)|asset_preview\.png)\Z"
+    r"(?:screenshot-[0-9a-f]{32}\.png|export-[0-9a-f]{32}\.(?:png|jpg|jpeg|webp|dd2vtt)|asset_preview\.png)\Z"
 )
 CAPTURE_RETENTION_ENV = "BATTLEMAP_MCP_CAPTURE_RETENTION"
 
@@ -607,6 +780,20 @@ def _wait_for_file(path: str, timeout: float = 60.0) -> bytes:
             pass
         time.sleep(min(0.3, max(0.0, deadline - time.monotonic())))
     raise BridgeUnavailableError(f"render did not complete within {timeout:.0f}s ({path})")
+
+
+def _wait_for_json(path: str, timeout: float = 60.0) -> dict[str, Any]:
+    """Wait for a whole JSON object Dungeondraft is writing, and return it."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            found = json.loads(Path(path).read_bytes())
+            if isinstance(found, dict):
+                return found
+        except (OSError, ValueError):
+            pass  # missing or still being written
+        time.sleep(min(0.3, max(0.0, deadline - time.monotonic())))
+    raise BridgeUnavailableError(f"export did not complete within {timeout:.0f}s ({path})")
 
 
 # --------------------------------------------------------------------------
@@ -900,7 +1087,27 @@ def _thumbnail_warning(listed: dict, counts: dict[str, int | None], saved: str) 
 
 
 @tool()
-def prepare_map_with_packs(filename: str, packs: list[str] | None = None) -> dict:
+def prepare_map_with_packs(
+    filename: Annotated[
+        str,
+        Field(
+            description=(
+                "Bare name for the new map copy, saved in the configured save "
+                "directory; must not already exist."
+            )
+        ),
+    ],
+    packs: Annotated[
+        list[str] | None,
+        Field(
+            description=(
+                "Required: pack ids to include (from list_asset_packs or "
+                "search_pack_contents). The copy keeps the open map's packs and "
+                "adds these."
+            )
+        ),
+    ] = None,
+) -> dict:
     """Copy the open map into one that INCLUDES asset packs, and open it.
 
     Dungeondraft scopes packs per map and a map's set is fixed when it is
@@ -912,12 +1119,9 @@ def prepare_map_with_packs(filename: str, packs: list[str] | None = None) -> dic
     running it on an empty scratch map costs nothing, while running it on a
     finished map means continuing in the copy from here on.
 
-    filename: bare name for the new map, in the configured save directory.
-    packs: pack ids to include, from list_asset_packs or search_pack_contents.
-      REQUIRED — choose them. The copy keeps the open map's packs and adds
-      these. Including every installed pack is costly on a large library, and
-      one pack can dominate the catalogue. Pick by what the brief needs;
-      adding more later means preparing another copy.
+    Choose `packs` by what the brief needs: including every installed pack is
+    costly on a large library, and one pack can dominate the catalogue. Adding
+    more later means preparing another copy.
 
     The open map is saved first so the copy is current. Assets from a pack the
     map does not include are not merely hidden: placing one produces an object
@@ -1567,12 +1771,53 @@ def _list_assets_many(
 
 @tool()
 def list_assets(
-    category: str = "Objects",
-    search: str = "",
-    limit: int = 100,
-    vanilla_only: bool = False,
-    match_mode: str = "substring",
-    min_score: float = DEFAULT_MIN_SCORE,
+    category: Annotated[
+        str,
+        Field(
+            description=(
+                "Asset category, e.g. 'Objects', 'Walls', 'Paths', 'Terrain', "
+                "'Lights', 'Portals', 'Roofs'; see list_asset_categories."
+            )
+        ),
+    ] = "Objects",
+    search: Annotated[
+        str,
+        Field(
+            description=(
+                "Case-insensitive term matched against asset paths ('chair', "
+                "'door', 'grass'); empty lists the category."
+            )
+        ),
+    ] = "",
+    limit: Annotated[
+        int, Field(description="Most asset paths returned in one call (default 100).")
+    ] = 100,
+    vanilla_only: Annotated[
+        bool,
+        Field(
+            description=(
+                "Only core Dungeondraft assets, so pack assets cannot crowd them out of a page."
+            )
+        ),
+    ] = False,
+    match_mode: Annotated[
+        str,
+        Field(
+            description=(
+                "'substring' (default, contiguous), 'tokens' (every word, any "
+                "order) or 'fuzzy' (tokens plus resemblance, ranked)."
+            )
+        ),
+    ] = "substring",
+    min_score: Annotated[
+        float,
+        Field(
+            description=(
+                "Lowest similarity score, 0 to 1, kept when match_mode is 'fuzzy' "
+                "(default 0.55); other modes ignore it."
+            )
+        ),
+    ] = DEFAULT_MIN_SCORE,
     searches: Annotated[
         list[str] | None,
         Field(
@@ -1605,13 +1850,11 @@ def list_assets(
 ) -> dict:
     """List asset paths in a category, optionally filtered by a case-insensitive substring.
 
-    category: e.g. 'Objects', 'Walls', 'Paths', 'Terrain', 'Lights', 'Portals', 'Roofs'.
-    search: substring matched against the asset path ('chair', 'door', 'grass').
     Pass a returned path, verbatim, as the 'asset' of the create tools.
 
-    searches: up to 8 terms instead of `search` (more is refused; split the
-    call). Results come under `results`, keyed by term, sharing a budget of 80
-    paths (`per_term_limit`): for choosing a handful, not reading the catalogue.
+    With `searches` (up to 8 terms; more is refused, so split the call) results
+    come under `results`, keyed by term, sharing a budget of 80 paths
+    (`per_term_limit`): for choosing a handful, not reading the catalogue.
 
     Results depend on the packs THIS MAP includes: none gives the ~1800 core
     assets, a full library over a hundred thousand. If a search comes up thin,
@@ -1633,10 +1876,7 @@ def list_assets(
     retried only under words naming the same thing (rug/carpet, armour/armor);
     `matched_with` says which matched, `also_tried` lists misses.
 
-    vanilla_only: core assets only, so packs cannot crowd them out of a page.
-    pack: id or name of a pack this map includes (list_asset_packs); results
-    come from it alone. Others are refused, naming the choices.
-    theme: a theme's words, with the Theme Search mod.
+    A `pack` this map does not include is refused, naming the choices.
     """
     require_choice(match_mode, list(MATCH_MODES), "match_mode")
     if not 0.0 <= min_score <= 1.0:
@@ -1856,7 +2096,22 @@ def _list_assets_one(
 
 
 @tool()
-def get_skill(name: str = "", file: str = "") -> dict | str:
+def get_skill(
+    name: Annotated[
+        str,
+        Field(
+            description=("Name of a procedure from the listing; omit both arguments to list them.")
+        ),
+    ] = "",
+    file: Annotated[
+        str,
+        Field(
+            description=(
+                "Path of a linked reference file that a skill named, read in place of a skill."
+            )
+        ),
+    ] = "",
+) -> dict | str:
     """Step-by-step map-making procedures: interiors, outdoor scenes, lighting,
     materials, composition, visual review and rebuilding from a .dd2vtt.
 
@@ -1881,10 +2136,26 @@ def search_pack_contents(
             description=f"1 to {MAX_SEARCHES} terms, e.g. ['pergola', 'well', 'hay bale'].",
         ),
     ],
-    category: str = "Objects",
-    packs: list[str] | None = None,
-    match_mode: str = "tokens",
-    limit: int = 20,
+    category: Annotated[
+        str, Field(description="Asset category to search (default 'Objects').")
+    ] = "Objects",
+    packs: Annotated[
+        list[str] | None,
+        Field(
+            description=("Limit the search to these pack ids; omit to search every installed pack.")
+        ),
+    ] = None,
+    match_mode: Annotated[
+        str, Field(description="'tokens' (default; every word, any order) or 'substring'.")
+    ] = "tokens",
+    limit: Annotated[
+        int,
+        Field(
+            description=(
+                "Top paths returned per term (default 20; at most 80 shared across all terms)."
+            )
+        ),
+    ] = 20,
 ) -> dict:
     """Search INSIDE every installed asset pack, including packs this map lacks.
 
@@ -1893,9 +2164,8 @@ def search_pack_contents(
     thin, to choose packs by what they contain. Read-only; Dungeondraft need not
     be running.
 
-    Terms match asset paths and the pack's own tags. match_mode: 'tokens'
-    (every word, any order) or 'substring'. Not synonyms: "mug" will not find
-    a tankard.
+    Terms match asset paths and the pack's own tags. Not synonyms: "mug" will
+    not find a tankard.
 
     Per term, `matched_by_pack` counts every match in each pack, and `best`
     holds the top paths (`limit` per term, 80 shared), grouped by pack.
@@ -1909,8 +2179,6 @@ def search_pack_contents(
     it: preview_assets to look, then prepare_map_with_packs(filename,
     packs=[ids]), which keeps the map's current packs and adds these. A pack
     Dungeondraft has not loaded cannot be included until it is.
-
-    packs: limit the search to these pack ids.
     """
     require_choice(match_mode, ["tokens", "substring"], "match_mode")
     require_choice(category, list(pack_contents.CATEGORIES), "category")
@@ -1994,11 +2262,37 @@ PREVIEW_ASSETS_LIMIT = 32
 
 @tool()
 def preview_assets(
-    assets: Annotated[list[str], Field(max_length=PREVIEW_ASSETS_LIMIT)],
-    category: str = "Objects",
-    columns: int = 4,
-    cell_px: int = 128,
-    true_scale: bool = False,
+    assets: Annotated[
+        list[str],
+        Field(
+            max_length=PREVIEW_ASSETS_LIMIT,
+            description=(
+                "Asset paths from list_assets or search_pack_contents, at most "
+                f"{PREVIEW_ASSETS_LIMIT}; cells are laid out in this order."
+            ),
+        ),
+    ],
+    category: Annotated[
+        str,
+        Field(
+            description=("Asset category the paths belong to; must match them (default 'Objects').")
+        ),
+    ] = "Objects",
+    columns: Annotated[
+        int, Field(description="Columns in the contact sheet, 1 to 8 (default 4).")
+    ] = 4,
+    cell_px: Annotated[
+        int, Field(description="Pixel size each asset is fitted into, 32 to 256 (default 128).")
+    ] = 128,
+    true_scale: Annotated[
+        bool,
+        Field(
+            description=(
+                "Draw every asset at one scale, set by the largest, so relative "
+                "sizes show; default fits each to its cell."
+            )
+        ),
+    ] = False,
 ) -> list[Image | str]:
     """LOOK at candidate assets before committing to one. Read-only.
 
@@ -2023,11 +2317,7 @@ def preview_assets(
     your floor under your lighting. It catches the gross mistake (stone where
     you wanted wood); the map render still settles the subtle one.
 
-    assets: paths from list_assets or search_pack_contents, at most 32.
-    category must match them.
-    columns: 1-8. cell_px: 32-256, the size each asset is fitted into.
-    true_scale: draw every asset at ONE scale, set by the largest, so relative
-      sizes show; `woxels_per_cell` says what a cell spans.
+    With true_scale, `woxels_per_cell` says what a cell spans.
 
     Returns the sheet and JSON: per asset, in order, `sizes` [w, h] woxels at
     scale 1 and `drawn` [x, y, w, h], the opaque part (Objects only).
@@ -2067,7 +2357,17 @@ def preview_assets(
 
 
 @tool()
-def repair_terrain(force: bool = False) -> dict:
+def repair_terrain(
+    force: Annotated[
+        bool,
+        Field(
+            description=(
+                "Blank a splat that is already usable, throwing away working "
+                "terrain; off by default."
+            )
+        ),
+    ] = False,
+) -> dict:
     """Rebuild a level's terrain splat when the engine dropped it. Destructive.
 
     Only needed on a map whose terrain has already been lost. Symptom: every
@@ -2085,8 +2385,6 @@ def repair_terrain(force: bool = False) -> dict:
     all it restores is a usable surface to paint on, so the terrain has to be
     laid down again afterwards. Nothing else on the map is touched.
 
-    force: blank a splat that is already usable. This throws away working
-      terrain, so it is off by default.
     """
     status = bridge.request("get_status")
     if not status.get("map_open"):
@@ -2095,7 +2393,26 @@ def repair_terrain(force: bool = False) -> dict:
 
 
 @tool()
-def validate_scene(samples: int = 48, emitter_reach: float = DEFAULT_EMITTER_REACH) -> dict:
+def validate_scene(
+    samples: Annotated[
+        int,
+        Field(
+            description=(
+                "Grid resolution per side for the terrain read, 2 to 64 (default "
+                "48); higher is slower and finds smaller gaps."
+            )
+        ),
+    ] = 48,
+    emitter_reach: Annotated[
+        float,
+        Field(
+            description=(
+                "How close, in woxels, an emitter must be to account for a light "
+                "(default 256, one tile)."
+            )
+        ),
+    ] = DEFAULT_EMITTER_REACH,
+) -> dict:
     """Check that the map has ground and that its light has causes. Read-only.
 
     Two failures that a render shows but cannot diagnose, and that no element
@@ -2127,10 +2444,8 @@ def validate_scene(samples: int = 48, emitter_reach: float = DEFAULT_EMITTER_REA
     the open ground needs no local sources at all; at night it wants the light
     to come from things that are in the scene.
 
-    samples: grid resolution per side for the terrain read, 2-64. Higher is
-      slower and finds smaller gaps.
-    emitter_reach: how close (in woxels) an emitter must be to account for a
-      light. One tile by default — a light is meant to sit on its source.
+    A light is meant to sit on its source, so `emitter_reach` defaults to one
+    tile.
     """
     if samples < 2 or samples > 64:
         raise ValidationError("samples must be between 2 and 64")
@@ -2174,7 +2489,27 @@ def validate_scene(samples: int = 48, emitter_reach: float = DEFAULT_EMITTER_REA
 
 
 @tool()
-def validate_floorplan(cell_woxels: int = 64, min_room_tiles: float = 1.0) -> dict:
+def validate_floorplan(
+    cell_woxels: Annotated[
+        int,
+        Field(
+            description=(
+                "Analysis resolution in woxels (default 64, a quarter tile); "
+                "smaller is more exact and slower, and a value above a door's width"
+                " can seal doorways."
+            )
+        ),
+    ] = 64,
+    min_room_tiles: Annotated[
+        float,
+        Field(
+            description=(
+                "Ignore enclosed areas smaller than this many tiles (default 1.0), "
+                "so slivers between near-touching walls are not rooms."
+            )
+        ),
+    ] = 1.0,
+) -> dict:
     """Check a floorplan's structure BEFORE furnishing it. Read-only.
 
     Answers the questions element counts cannot: is every room reachable, does
@@ -2204,12 +2539,6 @@ def validate_floorplan(cell_woxels: int = 64, min_room_tiles: float = 1.0) -> di
 
     Doors are analysed as openings regardless of their `closed` flag — that
     controls light, not movement.
-
-    cell_woxels: analysis resolution, 64 (a quarter tile) by default. Smaller
-      is more exact and slower; a value above a door's width can seal doorways
-      and report false failures.
-    min_room_tiles: ignore enclosed areas below this, so the sliver between two
-      nearly-touching walls is not reported as a room.
     """
     require_positive(cell_woxels, "cell_woxels")
     if cell_woxels > WOXELS_PER_TILE:
@@ -2245,7 +2574,18 @@ def validate_floorplan(cell_woxels: int = 64, min_room_tiles: float = 1.0) -> di
 
 
 @tool()
-def validate_placements(tolerance_woxels: float = DEFAULT_TOLERANCE) -> dict:
+def validate_placements(
+    tolerance_woxels: Annotated[
+        float,
+        Field(
+            description=(
+                "How far past a wall's centre line, in woxels, an object may reach "
+                "on both sides before it counts as crossing (default 24, not "
+                "negative)."
+            )
+        ),
+    ] = DEFAULT_TOLERANCE,
+) -> dict:
     """Find objects that intrude on the architecture. Read-only.
 
     Use it after furnishing, before judging the render by eye. These defects
@@ -2273,9 +2613,7 @@ def validate_placements(tolerance_woxels: float = DEFAULT_TOLERANCE) -> dict:
     are rotation-aware. A finding is evidence, not a verdict: a hearth set INTO
     a thick wall is deliberate and will be reported.
 
-    tolerance_woxels: how far past a wall's centre line an object may reach on
-      both sides before it counts as crossing. The default (24) keeps flush
-      furniture quiet; lower it to catch shallower intrusions.
+    The default `tolerance_woxels` (24) keeps flush furniture quiet.
     """
     if tolerance_woxels < 0:
         raise ValidationError("tolerance_woxels cannot be negative")
@@ -2301,25 +2639,52 @@ def validate_placements(tolerance_woxels: float = DEFAULT_TOLERANCE) -> dict:
 
 @tool()
 def list_elements(
-    kind: str = "objects",
-    limit: int = 200,
-    include_points: bool = False,
-    offset: int = 0,
-    include_bounds: bool = False,
+    kind: Annotated[
+        str,
+        Field(
+            description=(
+                "One of 'objects' (default), 'walls', 'lights', 'paths', 'portals',"
+                " 'roofs' or 'texts'."
+            )
+        ),
+    ] = "objects",
+    limit: Annotated[
+        int,
+        Field(
+            description=(
+                "Most elements returned (default 200); read `total` and `truncated` for the rest."
+            )
+        ),
+    ] = 200,
+    include_points: Annotated[
+        bool,
+        Field(
+            description=(
+                "Also return each wall's and path's polyline (default false; large on big maps)."
+            )
+        ),
+    ] = False,
+    offset: Annotated[
+        int, Field(description="Skip this many elements first, for paging through a large map.")
+    ] = 0,
+    include_bounds: Annotated[
+        bool,
+        Field(
+            description=(
+                "Give objects `opaque_bounds` too; reads every texture's pixels "
+                "once, so ask only when fitting something."
+            )
+        ),
+    ] = False,
 ) -> dict:
     """List elements currently on the map with their ids, positions, rotation, scale and asset.
 
-    kind: one of 'objects', 'walls', 'lights', 'paths', 'portals', 'roofs', 'texts'.
     Use the returned ids with move_element / modify_object / delete_element / select_elements.
 
-    include_points: also return each wall's and path's polyline. Walls and paths
-      are shapes, not points — without this they report a meaningless single
-      position (a real hand-built map lists every wall at [0, 0]). Off by
-      default because a map can hold hundreds of paths and the coordinates
-      swamp the listing; get_element always includes them for one element.
-    offset: skip this many before returning, for paging through a large map.
-    include_bounds: give objects `opaque_bounds` too, as get_element does. It
-      reads every texture's pixels once, so ask only when fitting something.
+    Walls and paths are shapes, not points: without include_points they report
+    a meaningless single position (a real hand-built map lists every wall at
+    [0, 0]); get_element always includes the polyline for one element. Use
+    `offset` to page through a large map.
 
     Objects carry `bounds`, [x0, y0, x1, y1] in woxels after scale and
     rotation: where the canvas reaches.
@@ -2356,7 +2721,11 @@ def get_composition_snapshot() -> dict:
 
 
 @tool()
-def get_element(id: int) -> dict:
+def get_element(
+    id: Annotated[
+        int, Field(description="Element id from a create call, list_elements or get_recent_nodes.")
+    ],
+) -> dict:
     """Get details (kind, position, rotation, scale, asset) for a single element by id.
 
     Objects carry `bounds` and `opaque_bounds`, [x0, y0, x1, y1] in woxels after
@@ -2635,28 +3004,64 @@ def _light_params(spec: object, where: str, model: type[LightSpec] = LightSpec) 
 
 @tool()
 def import_image(
-    path: str,
-    x: float,
-    y: float,
-    width: float,
-    height: float | None = None,
-    rotation: float = 0.0,
-    sorting: int = 0,
-    layer: int = 100,
-    block_light: bool = False,
-    snap: str = "",
+    path: Annotated[
+        str,
+        Field(
+            description=(
+                "Absolute path to a local PNG the user named (at most 32 MiB, 8192 "
+                "px per side, 16 million pixels)."
+            )
+        ),
+    ],
+    x: Annotated[float, Field(description="Centre X in woxels (256 per tile).")],
+    y: Annotated[float, Field(description="Centre Y in woxels (256 per tile, y grows down).")],
+    width: Annotated[
+        float, Field(description="Unrotated width in woxels, transparent margins included.")
+    ],
+    height: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Unrotated height in woxels, margins included; omit to keep the aspect ratio."
+            )
+        ),
+    ] = None,
+    rotation: Annotated[float, Field(description="Rotation in degrees (default 0).")] = 0.0,
+    sorting: Annotated[
+        int, Field(description="0 draws over, 1 under, other objects on the same layer.")
+    ] = 0,
+    layer: Annotated[
+        int,
+        Field(
+            description=(
+                "Layer VALUE, a multiple of 100 from -500 to 900 (also 1100 with "
+                "the Unofficial Patch), not a menu index. Higher draws above. "
+                "Default 100."
+            )
+        ),
+    ] = 100,
+    block_light: Annotated[
+        bool, Field(description="Whether the image stops light passing through it (default false).")
+    ] = False,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none' places exactly as given; 'grid' snaps to the grid; 'auto' "
+                "follows the user's Custom Snap grid. Omit to use their Placements "
+                "setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Place a local PNG on the map as an object, as dragging it in would.
 
-    path: absolute path to a PNG the user named; never guess one.
-    x, y: centre in woxels; width, height: unrotated size in woxels.
-    Omit height to keep the aspect ratio. The size includes transparent
-    margins. rotation is degrees. Alpha is kept.
+    Never guess a path: use one the user named. Alpha is kept.
     The saved map holds the image, so it reopens without the file. The
     returned id works with move, modify, duplicate, delete, undo and
     checkpoints. The image does not join the asset library, so list_assets
     will not find it. Reimporting changed bytes makes a new texture.
-    PNG only: at most 32 MiB, 8192 px per side and 16 million pixels.
+    PNG only.
     For a reusable tagged library entry, use create_image_pack instead.
     """
     source = Path(path).expanduser()
@@ -2703,20 +3108,46 @@ class PackImage(BaseModel):
 
 @tool()
 def create_image_pack(
-    filename: str,
-    name: str,
-    images: list[PackImage],
-    pack_id: str = "",
-    author: str = "",
+    filename: Annotated[
+        str,
+        Field(
+            description=(
+                "Bare name for the NEW .dungeondraft_pack, written into "
+                "Dungeondraft's configured asset folder; existing files are never "
+                "overwritten."
+            )
+        ),
+    ],
+    name: Annotated[str, Field(description="Title of the pack, related to the map or project.")],
+    images: Annotated[
+        list[PackImage],
+        Field(
+            description=(
+                "Images to include, each {path: absolute PNG path, name: library "
+                "name, tags: list of descriptive tags such as ['furniture', "
+                "'oak']}."
+            )
+        ),
+    ],
+    pack_id: Annotated[
+        str,
+        Field(
+            description=(
+                "Optional eight alphanumeric characters; generated when omitted. "
+                "Prefer a new id during a live session."
+            )
+        ),
+    ] = "",
+    author: Annotated[
+        str,
+        Field(description=("Optional author name for the pack, at most 120 printable characters.")),
+    ] = "",
 ) -> dict:
     """Build a native, reusable .dungeondraft_pack of named, tagged PNG objects.
 
     Writes only into Dungeondraft's configured asset folder (Settings > Assets),
-    never to an arbitrary path. filename: bare NEW .dungeondraft_pack name in
-    that folder; existing files are never overwritten. name: pack title related
-    to the map/project. Each image needs an absolute PNG path, a library name,
-    and descriptive tags (e.g. furniture, workshop, oak). PNG alpha is kept.
-    pack_id: optional eight alphanumeric characters; generated if omitted.
+    never to an arbitrary path, and never over an existing file. PNG alpha is
+    kept.
 
     This creates a complete pack; it does not edit third-party archives. To
     extend a collection, rebuild from the full image list under a new filename.
@@ -2735,18 +3166,92 @@ def create_image_pack(
 
 @tool()
 def place_object(
-    asset: str,
-    x: float | None = None,
-    y: float | None = None,
-    scale: float = 1.0,
-    rotation: float = 0.0,
-    sorting: int = 0,
-    layer: int = 100,
-    color: str = "",
-    modulate: str = "",
-    block_light: bool | None = None,
-    snap: str = "",
-    light: LightSpec | None = None,
+    asset: Annotated[
+        str,
+        Field(
+            description=("An Objects asset path, verbatim from list_assets(category='Objects').")
+        ),
+    ],
+    x: Annotated[
+        float | None,
+        Field(
+            description=("X position in woxels (256 per tile); omit x and y for the map center.")
+        ),
+    ] = None,
+    y: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Y position in woxels (256 per tile, y grows down); omit x and y "
+                "for the map center."
+            )
+        ),
+    ] = None,
+    scale: Annotated[
+        float, Field(description="Size multiplier, greater than 0 (default 1.0).")
+    ] = 1.0,
+    rotation: Annotated[float, Field(description="Rotation in degrees (default 0).")] = 0.0,
+    sorting: Annotated[
+        int, Field(description="0 draws over, 1 under, other objects on the same layer.")
+    ] = 0,
+    layer: Annotated[
+        int,
+        Field(
+            description=(
+                "Layer VALUE, a multiple of 100 from -500 to 900 (also 1100 with "
+                "the Unofficial Patch), not a menu index. Higher draws above. "
+                "Default 100; raise it to put something on a surface."
+            )
+        ),
+    ] = 100,
+    color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' hex colour for a colourable asset (list_assets "
+                "`colorable`), baked at placement and never changeable afterwards; "
+                "empty places it uncoloured."
+            )
+        ),
+    ] = "",
+    modulate: Annotated[
+        str,
+        Field(
+            description=(
+                "Retained for compatibility; any nonempty value is refused because "
+                "the tint does not survive saving."
+            )
+        ),
+    ] = "",
+    block_light: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "Whether the object stops light passing through it; omit to leave "
+                "the engine default."
+            )
+        ),
+    ] = None,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none' places exactly as given; 'grid' snaps to the grid; 'auto' "
+                "follows the user's Custom Snap grid. Omit to use their Placements "
+                "setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
+    light: Annotated[
+        LightSpec | None,
+        Field(
+            description=(
+                "Light made at the object's position in the same undo step: {color,"
+                " energy, range, shadows, asset} as for add_light. The reply "
+                "carries light_id."
+            )
+        ),
+    ] = None,
 ) -> dict:
     """Place an object (prop) on the current map. Returns the new element id.
 
@@ -2758,30 +3263,20 @@ def place_object(
     green tablecloth); if nothing fits better, Dungeondraft's own default is
     #6b3834.
 
-    asset: an Objects asset path from list_assets(category='Objects').
-    x, y: woxel coordinates; defaults to map center. rotation: degrees.
-    sorting: 0=over, 1=under. snap: 'none', 'grid' or 'auto'; see get_snap_settings.
+    Two different tints, do not confuse them: `color` is Dungeondraft's own
+    colourable-asset colour, the same thing the app's colour picker sets. Only
+    assets carrying the colourable attribute respond to it (including colorable
+    carpets and crystals); on any other asset it is stored and never renders.
+    `modulate` is refused.
 
-    Two different tints, do not confuse them:
+    Layer 100 is where most objects belong. Raise `layer` to put something ON a
+    surface: a floor pattern sits on 100, so a mug placed on 100 can be buried
+    by it, while 200 puts the mug above. `sorting` only reorders siblings within
+    one layer and cannot do this. The response reports the layer the object
+    actually landed on.
 
-    color: '#rrggbb', Dungeondraft's own colourable-asset colour — the same
-      thing the app's colour picker sets. Only assets carrying the colourable
-      attribute respond to it (including colorable carpets and crystals). On any
-      other asset it is stored and never renders.
-    modulate: retained for compatibility, but nonempty values are refused because
-      Dungeondraft does not preserve this tint when saving and reopening.
-
-    layer: which layer the object is drawn on — a VALUE, a multiple of 100 from
-      -500 to 900 (also 1100, Above Lights, when get_status.unofficial_patch is
-      loaded), not a menu index. 100 is the default and where most objects
-      belong. Raise it to put something ON a surface: a floor pattern sits on
-      100, so a mug placed on 100 can be buried by it, while 200 puts the mug
-      above. `sorting` only reorders siblings within one layer and cannot do
-      this. The response reports the layer the object actually landed on.
-
-    light: {color, energy, range, shadows, asset} as in add_light, made at the
-      object's position in the same undo step: a lantern and its glow. The
-      reply carries `light_id`.
+    `light` makes a lantern and its glow in one undo step; the reply carries
+    `light_id`.
     """
     require_positive(scale, "scale")
     require_choice(sorting, [0, 1], "sorting")
@@ -2841,11 +3336,57 @@ class PlacedObject(BaseModel):
 
 @tool()
 def place_objects(
-    objects: Annotated[list[PlacedObject] | None, Field(max_length=BATCH_LIMIT)] = None,
-    file: str = "",
-    snap: str = "",
-    defaults: dict | None = None,
-    dry_run: bool = False,
+    objects: Annotated[
+        list[PlacedObject] | None,
+        Field(
+            max_length=BATCH_LIMIT,
+            description=(
+                f"Up to {BATCH_LIMIT} entries, each with place_object's arguments "
+                "(asset, x, y, scale, rotation, sorting, layer, color, block_light,"
+                " light). All-or-nothing. Give objects or file, not both."
+            ),
+        ),
+    ] = None,
+    file: Annotated[
+        str,
+        Field(
+            description=(
+                "Absolute path to a JSON file of up to 1000 entries (a list, or "
+                "{'objects': [...]}), instead of objects."
+            )
+        ),
+    ] = "",
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "Snap mode applied to every entry that has an x and y. 'none' "
+                "places exactly as given; 'grid' snaps to the grid; 'auto' follows "
+                "the user's Custom Snap grid. Omit to use their Placements setting."
+                " See get_snap_settings."
+            )
+        ),
+    ] = "",
+    defaults: Annotated[
+        dict | None,
+        Field(
+            description=(
+                "Fields merged under every entry (e.g. color, layer, scale); a "
+                "field an entry sets wins. Not asset, x or y. A file may carry "
+                "its own as {'defaults': {...}, 'objects': [...]}; this argument "
+                "wins over the file's, key by key."
+            )
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description=(
+                "Place nothing; report every bad entry (first 20), how many would "
+                "place, and how many lie off the map. Needs a 1.5.1 bridge."
+            )
+        ),
+    ] = False,
 ) -> dict:
     """Place many objects at chosen positions in ONE call and ONE undo step.
 
@@ -2860,18 +3401,14 @@ def place_objects(
     placed, and if one entry fails the whole batch is rolled back, so the map
     never holds a half-finished batch whose ids you were not told.
 
-    file: an absolute path to a JSON file of the same entries (a list, or
-      {"objects": [...]}), up to 1000. Use it when a script computed the
-      positions: write the file and pass its path instead of copying hundreds
-      of entries into the call. The reply is compact: `placed`, `id_ranges`
-      ([first, last] runs of ids) and `colorable_without_color`.
+    Use `file` when a script computed the positions: write the file and pass
+    its path instead of copying hundreds of entries into the call. The reply is
+    then compact: `placed`, `id_ranges` ([first, last] runs of ids) and
+    `colorable_without_color`.
 
-    defaults: fields for every entry that does not set them, e.g.
-      {"color": "#5c6b73"}; not asset, x or y. A file may hold its own beside
-      "objects"; this argument wins.
-
-    dry_run: place nothing; report every bad entry, not just the first:
-      would_place, problems (first 20), problem_count, out_of_bounds.
+    Fields every entry shares (a palette's color, a layer) go in `defaults`
+    once. Check a large batch with `dry_run` first: it lists every bad entry,
+    where a real call stops at the first.
 
     Returns `objects`: one {id, position, layer} per entry, in the order you
     passed them (with `light_id` for an entry that has a `light`), plus `ids`.
@@ -2881,8 +3418,6 @@ def place_objects(
     default is #6b3834.
 
     One undo() reverses the whole batch while it is the latest operation.
-    snap applies to every entry with an x and y; see get_snap_settings.
-
     A batch placed entirely at scale 1.0 on quarter turns comes back with an
     `arrangement_note`: most placements read better with slight variation.
     """
@@ -3165,24 +3700,172 @@ def _arrange_target(target_id: int | None, mode: str) -> tuple[dict, Box]:
 @tool()
 @one_map
 def arrange_objects(
-    mode: str,
-    assets: Annotated[list[str], Field(min_length=1, max_length=MAX_ARRANGE_ASSETS)],
-    count: Annotated[int | None, Field(ge=1, le=layout.MAX_ARRANGED)] = None,
-    along: Annotated[list[list[float]] | None, Field(min_length=2, max_length=2)] = None,
-    wall_id: int | None = None,
-    toward: Annotated[list[float] | None, Field(min_length=2, max_length=2)] = None,
-    target_id: int | None = None,
-    facing: str = "down",
-    shape: str = "auto",
-    gap: Annotated[float | None, Field(ge=0, le=2048)] = None,
-    margin: Annotated[float | None, Field(ge=0, le=1024)] = None,
-    clearance: Annotated[float, Field(ge=-256, le=1024)] = -16.0,
-    scale: Annotated[float, Field(gt=0, le=10)] = 1.0,
-    layer: int | None = None,
-    color: str = "",
-    jitter: bool = True,
-    seed: int | None = None,
-    dry_run: bool = False,
+    mode: Annotated[
+        str,
+        Field(
+            description=(
+                "'along_wall' (a row against a wall), 'around' (seats around a "
+                "table) or 'on_surface' (items on a table or shelf)."
+            )
+        ),
+    ],
+    assets: Annotated[
+        list[str],
+        Field(
+            min_length=1,
+            max_length=MAX_ARRANGE_ASSETS,
+            description=(
+                f"1 to {MAX_ARRANGE_ASSETS} Objects asset paths from list_assets, "
+                "used in turn and repeated up to count."
+            ),
+        ),
+    ],
+    count: Annotated[
+        int | None,
+        Field(
+            ge=1,
+            le=layout.MAX_ARRANGED,
+            description=(
+                f"How many objects to place, 1 to {layout.MAX_ARRANGED}. Omitted: "
+                "along_wall fills the stretch, around uses 4, on_surface 3."
+            ),
+        ),
+    ] = None,
+    along: Annotated[
+        list[list[float]] | None,
+        Field(
+            min_length=2,
+            max_length=2,
+            description=(
+                "along_wall: the stretch of wall to line, [[x0, y0], [x1, y1]] in woxels."
+            ),
+        ),
+    ] = None,
+    wall_id: Annotated[
+        int | None,
+        Field(
+            description=(
+                "along_wall: id of the wall to use, when more than one lies close to `along`."
+            )
+        ),
+    ] = None,
+    toward: Annotated[
+        list[float] | None,
+        Field(
+            min_length=2,
+            max_length=2,
+            description=(
+                "along_wall: an [x, y] point on the room side; needed when the wall is not a loop."
+            ),
+        ),
+    ] = None,
+    target_id: Annotated[
+        int | None, Field(description="around / on_surface: id of the table or surface object.")
+    ] = None,
+    facing: Annotated[
+        str,
+        Field(
+            description=(
+                "Where each asset's front points at rotation 0: 'down' (default, "
+                "how Dungeondraft draws furniture), 'up', 'left' or 'right'."
+            )
+        ),
+    ] = "down",
+    shape: Annotated[
+        str,
+        Field(
+            description=(
+                "around: 'auto' (default; round if the table's name says round), 'round' or 'rect'."
+            )
+        ),
+    ] = "auto",
+    gap: Annotated[
+        float | None,
+        Field(
+            ge=0,
+            le=2048,
+            description=(
+                "along_wall: fixed spacing between objects in woxels, 0 to 2048; "
+                "omitted, spare room is shared evenly."
+            ),
+        ),
+    ] = None,
+    margin: Annotated[
+        float | None,
+        Field(
+            ge=0,
+            le=1024,
+            description=(
+                "Clear space in woxels, 0 to 1024: from corners and portals "
+                "(along_wall, default 32) or from the surface edge (on_surface, "
+                "default 12)."
+            ),
+        ),
+    ] = None,
+    clearance: Annotated[
+        float,
+        Field(
+            ge=-256,
+            le=1024,
+            description=(
+                "around: gap in woxels from the table's drawn edge, -256 to 1024; "
+                "negative tucks under (default -16)."
+            ),
+        ),
+    ] = -16.0,
+    scale: Annotated[
+        float,
+        Field(
+            gt=0,
+            le=10,
+            description=(
+                "Size multiplier for each placed asset, greater than 0 and at most "
+                "10 (default 1.0)."
+            ),
+        ),
+    ] = 1.0,
+    layer: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Layer VALUE (multiple of 100, -500 to 900); omitted, on_surface "
+                "goes one layer above the surface."
+            )
+        ),
+    ] = None,
+    color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' hex colour baked at placement for colourable assets; "
+                "empty places them uncoloured."
+            )
+        ),
+    ] = "",
+    jitter: Annotated[
+        bool,
+        Field(
+            description=(
+                "around: add a few degrees and woxels of variation so the seating "
+                "does not read as a grid (default true)."
+            )
+        ),
+    ] = True,
+    seed: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Fixes the random variation so a run is reproducible; the reply "
+                "reports the seed used."
+            )
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        Field(
+            description=("Plan only: return the layout without placing anything (default false).")
+        ),
+    ] = False,
 ) -> dict:
     """Lay furniture out against a wall, around a table, or on a surface, in ONE undo step.
 
@@ -3208,9 +3891,8 @@ def arrange_objects(
       defaults to one above the surface: 1100 over a 900 surface only with the
       Unofficial Patch, else refused.
 
-    facing: where each asset's front points at rotation 0. 'down' is how
-    Dungeondraft's own furniture is drawn; pack art may differ, so look, and
-    pass the facing it has. The reply says which was used.
+    Pack art may face differently from Dungeondraft's own furniture, so look,
+    and pass the `facing` it has. The reply says which was used.
 
     dry_run: plan only, place nothing. Returns `objects` (with ids when
     placed), `skipped` for items with no room, and `seed`. One undo() reverses
@@ -3355,20 +4037,50 @@ def arrange_objects(
 
 @tool()
 def draw_wall(
-    points: list[list[float]],
-    asset: str = "",
-    loop: bool = False,
-    shadow: bool = True,
-    type: int = 0,
-    joint: int = 1,
-    color: str = "",
-    snap: str = "",
+    points: Annotated[
+        list[list[float]],
+        Field(description="Wall path [[x, y], ...] in woxels, at least 2 points."),
+    ],
+    asset: Annotated[
+        str,
+        Field(
+            description=(
+                "A Walls asset path from list_assets(category='Walls'); omit for the default wall."
+            )
+        ),
+    ] = "",
+    loop: Annotated[
+        bool, Field(description="Close the path into a loop, e.g. a room (default false).")
+    ] = False,
+    shadow: Annotated[bool, Field(description="Draw the wall's shadow (default true).")] = True,
+    type: Annotated[int, Field(description="Wall type: 0 auto (default), 1 manual, 2 cave.")] = 0,
+    joint: Annotated[
+        int, Field(description="Corner joint: 0 sharp, 1 bevel (default), 2 round.")
+    ] = 1,
+    color: Annotated[
+        str, Field(description="'#rrggbb' hex colour tint for the wall; empty keeps the default.")
+    ] = "",
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none' places exactly as given; 'grid' snaps to the grid; 'auto' "
+                "follows the user's Custom Snap grid. Omit to use their Placements "
+                "setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Draw a wall through a list of [x, y] woxel points. Returns the new element id.
 
-    asset: optional Walls asset path. loop: close into a loop (e.g. a room).
-    type: 0=auto, 1=manual, 2=cave. joint: 0=sharp, 1=bevel, 2=round.
-    snap: 'none', 'grid' or 'auto'; see get_snap_settings.
+    Adds one wall element to the current level; it is undoable (one undo step)
+    and the id works with move_element, delete_element and add_portal's
+    wall-mounting. Only walls drawn this way carry line of sight into a VTT
+    export (a wall-textured path does not). To draw walls and a matching floor
+    for a room in one call use build_room, which also shares edges with
+    neighbouring rooms; to join two open walls use merge_walls; to move its
+    points and keep its doors use reshape_wall. Manual walls
+    (type=1) can be merged, automatic ones (the default) cannot.
     """
     require_points(points, minimum=2)
     require_choice(type, [0, 1, 2], "type")
@@ -3389,7 +4101,17 @@ def draw_wall(
 
 
 @tool()
-def merge_walls(ids: list[int]) -> dict:
+def merge_walls(
+    ids: Annotated[
+        list[int],
+        Field(
+            description=(
+                "Exactly two distinct wall ids (from draw_wall or list_elements); "
+                "the first survives and absorbs the second."
+            )
+        ),
+    ],
+) -> dict:
     """Join two matching open walls sharing one endpoint, in ONE undo step.
 
     The first ID survives; the second is removed. Mounted doors/windows retain
@@ -3407,24 +4129,101 @@ def merge_walls(ids: list[int]) -> dict:
     return bridge.request("merge_walls", ids=list(ids))
 
 
+# The bridge's MAX_WALL_POINTS: the most points merge_walls and reshape_wall take.
+MAX_WALL_POINTS = 512
+
+
+@tool()
+def reshape_wall(
+    id: Annotated[int, Field(description="The wall's id (from draw_wall or list_elements).")],
+    points: Annotated[
+        list[list[float]],
+        Field(
+            description=(
+                "The wall's new [[x, y], ...] in woxels, 2 to 512 points (3 for a looped "
+                "wall). A wall with doors or windows keeps its point count."
+            ),
+            min_length=2,
+            max_length=MAX_WALL_POINTS,
+        ),
+    ],
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none' places exactly as given; 'grid' snaps to the grid; 'auto' "
+                "follows the user's Custom Snap grid. Omit to use their Placements "
+                "setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
+) -> dict:
+    """Move a wall's points and keep its mounted doors and windows, in ONE undo step.
+
+    Each door stays on its own segment at the same fraction along it and turns
+    with that segment; ids, assets and open state are kept. Use it to drag a
+    corner, straighten a run or stretch a room. Moving the whole wall is
+    move_element; deleting and redrawing would lose its doors. Refused, with
+    nothing changed, for cave walls, a changed point count on a wall with
+    doors, a run that crosses itself, or a segment too short for its door.
+    Returns id, point_count, loop and each portal's id and new position.
+    """
+    require_points(points, minimum=2)
+    if len(points) > MAX_WALL_POINTS:
+        raise ValidationError(f"points: a wall takes at most {MAX_WALL_POINTS} points")
+    grid, snap_info = _snap_grid(snap, snapping.VANILLA_TILE)
+    result = bridge.request("reshape_wall", id=id, points=_snap_points(grid, points))
+    return _with_snap(result, snap_info)
+
+
 @tool()
 def draw_path(
-    points: list[list[float]],
-    asset: str,
-    layer: int = 0,
-    sorting: int = 0,
-    smoothness: float | None = None,
-    width: float | None = None,
-    fade_in: bool = False,
-    fade_out: bool = False,
-    grow: bool = False,
-    shrink: bool = False,
-    snap: str = "",
+    points: Annotated[
+        list[list[float]], Field(description="Path [[x, y], ...] in woxels, at least 2 points.")
+    ],
+    asset: Annotated[
+        str, Field(description="A Paths asset path from list_assets(category='Paths').")
+    ],
+    layer: Annotated[
+        int, Field(description="Layer VALUE, a multiple of 100 from -500 to 900 (default 0).")
+    ] = 0,
+    sorting: Annotated[
+        int, Field(description="0 draws over, 1 under, other objects on the same layer.")
+    ] = 0,
+    smoothness: Annotated[
+        float | None, Field(description="Curve smoothing; omit for the default.")
+    ] = None,
+    width: Annotated[
+        float | None,
+        Field(
+            description=("Width multiplier, greater than 0; omit for the asset's default width.")
+        ),
+    ] = None,
+    fade_in: Annotated[
+        bool,
+        Field(
+            description=(
+                "Fade the path's opacity in at its start, so a trail disappears into undergrowth."
+            )
+        ),
+    ] = False,
+    fade_out: Annotated[bool, Field(description="Fade the path's opacity out at its end.")] = False,
+    grow: Annotated[bool, Field(description="Taper the path's width up from its start.")] = False,
+    shrink: Annotated[
+        bool, Field(description="Taper the path's width down toward its end.")
+    ] = False,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none' places exactly as given; 'grid' snaps to the grid; 'auto' "
+                "follows the user's Custom Snap grid. Omit to use their Placements "
+                "setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Draw a path/road/river through a list of [x, y] woxel points. Returns the new element id.
-
-    asset: a Paths asset path from list_assets(category='Paths').
-    smoothness: optional curve smoothing. width: optional width scale multiplier.
 
     A wall-textured path looks like a wall but carries no line of sight into a
     VTT export. Where vision matters, run a real draw_wall along it too.
@@ -3440,8 +4239,6 @@ def draw_path(
 
     Set these per path, here: changing the PathTool's own options beforehand
     does not affect what this draws.
-
-    snap: 'none', 'grid' or 'auto'; see get_snap_settings.
     """
     require_finite(smoothness, "smoothness")
     if width is not None:
@@ -3480,29 +4277,76 @@ def _light_in_editor_units(element: Any) -> Any:
 
 @tool()
 def add_light(
-    x: float | None = None,
-    y: float | None = None,
-    color: str = "",
-    energy: float = 1.0,
-    range: float = 2.0,
-    shadows: bool = True,
-    asset: str = "",
-    snap: str = "",
-    lights: Annotated[list[PlacedLight] | None, Field(max_length=BATCH_LIMIT)] = None,
+    x: Annotated[
+        float | None,
+        Field(
+            description=("X position in woxels (256 per tile); omit x and y for the map center.")
+        ),
+    ] = None,
+    y: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Y position in woxels (256 per tile, y grows down); omit x and y "
+                "for the map center."
+            )
+        ),
+    ] = None,
+    color: Annotated[
+        str, Field(description="'#rrggbb' hex colour; empty uses the default warm light.")
+    ] = "",
+    energy: Annotated[float, Field(description="Brightness (default 1.0).")] = 1.0,
+    range: Annotated[
+        float,
+        Field(
+            description=(
+                "Reach of the light in the units Dungeondraft's Light tool shows (default 2.0)."
+            )
+        ),
+    ] = 2.0,
+    shadows: Annotated[
+        bool, Field(description="Whether the light casts shadows (default true).")
+    ] = True,
+    asset: Annotated[
+        str,
+        Field(
+            description=(
+                "Optional Lights gradient or cookie texture path from "
+                "list_assets(category='Lights')."
+            )
+        ),
+    ] = "",
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none' places exactly as given; 'grid' snaps to the grid; 'auto' "
+                "follows the user's Custom Snap grid. Omit to use their Placements "
+                "setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
+    lights: Annotated[
+        list[PlacedLight] | None,
+        Field(
+            max_length=BATCH_LIMIT,
+            description=(
+                f"Up to {BATCH_LIMIT} entries, each with x, y, color, energy, range, "
+                "shadows and asset, added as one all-or-nothing undo step; the "
+                "other arguments are then ignored."
+            ),
+        ),
+    ] = None,
 ) -> dict:
     """Add a light at a woxel position. Returns the new element id.
 
-    color: '#rrggbb' (default warm). energy: brightness.
-    range: the Range Dungeondraft's own Light tool shows, which its saved map
-      and a VTT export record too. get_element and list_elements report it
-      in the same units.
-    asset: optional Lights gradient/cookie texture path.
-    snap: 'none', 'grid' or 'auto'; see get_snap_settings.
+    `range` is the Range Dungeondraft's own Light tool shows, which its saved
+    map and a VTT export record too; get_element and list_elements report it in
+    the same units.
 
-    lights: up to 100 {x, y, color, energy, range, shadows, asset} entries,
-      added as ONE undo step and all-or-nothing; the other arguments are then
-      ignored. Returns `ids`. A light for an object: place_object(light=...).
-      modify_object changes a placed light's color, energy, range and shadows.
+    With `lights` the call returns `ids`. A light for an object:
+    place_object(light=...). modify_object changes a placed light's color,
+    energy, range and shadows.
     """
     if lights is not None:
         if not lights:
@@ -3540,22 +4384,109 @@ def add_light(
 
 @tool()
 def add_portal(
-    asset: str,
-    x: float | None = None,
-    y: float | None = None,
-    closed: bool | None = None,
-    radius: float = 64.0,
-    mount: str = "wall",
-    snap_max: float = 256.0,
-    flip: bool = False,
-    fallback_free: bool = True,
-    rotation: float = 0.0,
-    snap: str = "",
+    asset: Annotated[
+        str, Field(description="A Portals asset path from list_assets(category='Portals').")
+    ],
+    x: Annotated[
+        float | None,
+        Field(
+            description=("X position in woxels (256 per tile); omit x and y for the map center.")
+        ),
+    ] = None,
+    y: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Y position in woxels (256 per tile, y grows down); omit x and y "
+                "for the map center."
+            )
+        ),
+    ] = None,
+    closed: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "Whether it blocks sight in a VTT export: true is an openable door,"
+                " false a window. Omit to infer it from the asset (doors true, "
+                "windows false)."
+            )
+        ),
+    ] = None,
+    radius: Annotated[
+        float,
+        Field(
+            description=(
+                "Half-width in woxels (default 64): about 128 for a one-tile door, "
+                "256 for two tiles."
+            )
+        ),
+    ] = 64.0,
+    mount: Annotated[
+        str,
+        Field(
+            description=(
+                "'wall' (default) mounts on the nearest wall and cuts a gap in it; "
+                "'free' places a freestanding portal."
+            )
+        ),
+    ] = "wall",
+    snap_max: Annotated[
+        float,
+        Field(
+            description=(
+                "Furthest a wall may be, in woxels (default 256), and still capture the portal."
+            )
+        ),
+    ] = 256.0,
+    flip: Annotated[
+        bool, Field(description="Reverse the portal's facing (default false).")
+    ] = False,
+    fallback_free: Annotated[
+        bool,
+        Field(
+            description=(
+                "With mount='wall' and no wall within snap_max, place a "
+                "freestanding portal instead of erroring (default true)."
+            )
+        ),
+    ] = True,
+    rotation: Annotated[
+        float,
+        Field(
+            description=(
+                "Rotation in degrees for a freestanding portal; ignored when it mounts on a wall."
+            )
+        ),
+    ] = 0.0,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "Grid snap for x and y before mounting (not snap_max). 'none' "
+                "places exactly as given; 'grid' snaps to the grid; 'auto' follows "
+                "the user's Custom Snap grid. Omit to use their Placements setting."
+                " See get_snap_settings."
+            )
+        ),
+    ] = "",
 ) -> dict:
-    """Add a door/window portal at a woxel position. Returns the new element id.
+    """Add a door or window portal at a woxel position. Returns the new element id.
 
-    By default the portal MOUNTS on the nearest wall and the wall cuts a gap
-    around it (like placing a door by hand)."""
+    By default the portal MOUNTS on the nearest wall within `snap_max` and the
+    wall cuts a gap around it, as placing a door by hand does. A mounted portal
+    reports kind 'wall_portal', its `wall_id` and `snap_distance`; with no wall
+    in reach it falls back to a freestanding portal (kind 'portal') unless
+    fallback_free is false, in which case it errors. It adds one element to the
+    current level and is undoable as a create. Prefer this over place_object
+    for doors and windows: only portals reach a VTT export.
+
+    `closed` is Dungeondraft's "block light", and the ONLY thing a VTT export
+    says about a portal: true imports as an openable door that blocks sight,
+    false as a window that cannot be opened and that sight passes. Omit it:
+    doors get true, windows and empty frames false (the reply's `closed_from`
+    says so). Reversing it makes a VTT's doors act as windows;
+    validate_floorplan reports such portals.
+    """
     require_finite(x, "x")
     require_finite(y, "y")
     require_positive(radius, "radius")
@@ -3605,24 +4536,61 @@ def _frame_only_portal_note(asset: str) -> str:
 
 @tool()
 def add_roof(
-    points: list[list[float]],
-    asset: str,
-    width: float = 256.0,
-    type: int = 0,
-    sorting: int = 0,
-    sunlight: bool | None = None,
-    sun_angle: float = 315.0,
-    sun_contrast: float = 0.25,
+    points: Annotated[
+        list[list[float]],
+        Field(
+            description=(
+                "The roof's RIDGE line [[x, y], ...] in woxels, at least 2 points; "
+                "not a footprint to trace."
+            )
+        ),
+    ],
+    asset: Annotated[
+        str, Field(description="A Roofs asset path from list_assets(category='Roofs').")
+    ],
+    width: Annotated[
+        float,
+        Field(
+            description=(
+                "Woxels the roof slopes down on each side of the ridge (default "
+                "256); the footprint is the ridge's box grown by this."
+            )
+        ),
+    ] = 256.0,
+    type: Annotated[int, Field(description="Roof shape: 0 gable (default), 1 hip, 2 dormer.")] = 0,
+    sorting: Annotated[
+        int, Field(description="0 draws over, 1 under, other objects on the same layer.")
+    ] = 0,
+    sunlight: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "Shade the roof's faces from a sun direction so it reads as a solid"
+                " volume; omit to leave the tool's setting."
+            )
+        ),
+    ] = None,
+    sun_angle: Annotated[
+        float,
+        Field(
+            description=(
+                "Degrees the light comes FROM (default 315); use one angle for every roof on a map."
+            )
+        ),
+    ] = 315.0,
+    sun_contrast: Annotated[
+        float,
+        Field(
+            description=("How stark the shading is: 0 is flat, higher is starker (default 0.25).")
+        ),
+    ] = 0.25,
 ) -> dict:
     """Add a roof from its RIDGE LINE. Returns the new element id.
 
-    sunlight: shade the roof's faces from a sun direction. This is what makes a
-      roof read as a solid volume rather than a flat patch of tiles, and it is
-      worth setting on any exterior building.
-    sun_angle: degrees the light comes FROM. Use ONE angle for every roof on a
-      map — two buildings lit from different directions read as a mistake
-      immediately.
-    sun_contrast: 0 is flat, higher is starker.
+    Set `sunlight` on any exterior building: it makes a roof read as a solid
+    volume rather than a flat patch of tiles. Use ONE sun_angle for every roof
+    on a map: two buildings lit from different directions read as a mistake
+    immediately.
 
     IMPORTANT: `points` is the roof's ridge (the peak line), NOT a footprint to
     trace. DD builds a complete, self-closing roof that slopes down `width`
@@ -3636,8 +4604,7 @@ def add_roof(
     hips land on the short walls). Two points that are close together give a
     near-pyramid (a square hip roof).
 
-    asset: a Roofs asset path (list_assets('Roofs')). type: 0=gable, 1=hip,
-    2=dormer. Roofs render above everything (z 800). Undoable as a create.
+    Roofs render above everything (z 800). Undoable as a create.
     """
     require_positive(width, "width")
     require_finite(sun_angle, "sun_angle")
@@ -3662,13 +4629,57 @@ def add_roof(
 
 @tool()
 def place_pattern(
-    asset: str,
-    rect: list[float] | None = None,
-    points: list[list[float]] | None = None,
-    category: str = "Patterns",
-    color: str = "",
-    rotation: float | None = None,
-    z: int = -100,
+    asset: Annotated[
+        str,
+        Field(
+            description=("A pattern asset path from list_assets, in the bank named by category.")
+        ),
+    ],
+    rect: Annotated[
+        list[float] | None,
+        Field(
+            description=(
+                "[x, y, w, h] axis-aligned rectangle in woxels. Give rect or points, not both."
+            )
+        ),
+    ] = None,
+    points: Annotated[
+        list[list[float]] | None,
+        Field(
+            description=(
+                "Polygon outline [[x, y], ...] in woxels, at least 3 points. Give "
+                "rect or points, not both."
+            )
+        ),
+    ] = None,
+    category: Annotated[
+        str,
+        Field(
+            description=(
+                "Asset bank: 'Patterns' (default), 'Patterns Colorable', "
+                "'Materials', 'Simple Tiles' or 'Smart Tiles'."
+            )
+        ),
+    ] = "Patterns",
+    color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' hex colour tint; omit and a greyscale or red-mask "
+                "texture gets a neutral brown while one with its own colours stays "
+                "untinted."
+            )
+        ),
+    ] = "",
+    rotation: Annotated[float | None, Field(description="Pattern rotation in degrees.")] = None,
+    z: Annotated[
+        int,
+        Field(
+            description=(
+                "Layer VALUE, a multiple of 100 from -500 to 900 (default -100, below objects)."
+            )
+        ),
+    ] = -100,
 ) -> dict:
     """Place a tiled floor/pattern shape (the Building Tool's "Floor" / Pattern Shape).
 
@@ -3676,17 +4687,11 @@ def place_pattern(
     BELOW objects, distinct from terrain. Provide ONE of:
       rect: [x, y, w, h] axis-aligned rectangle, or
       points: [[x,y], ...] a polygon (>= 3 points), all in woxels.
-    asset: a pattern asset path from list_assets(category=...).
-    category: which asset bank — 'Patterns', 'Patterns Colorable', 'Materials',
-      'Simple Tiles', or 'Smart Tiles'.
-    color: '#rrggbb' tint. Omit it and a greyscale texture, or one drawn as a
-      red colour mask (tileset_diamond, _ornate, _wood_damaged), gets a
-      neutral brown, while one with its own colours (marble, painted tile) is
-      left untinted; the reply's texture_greyscale and texture_red_mask say
-      which.
-    rotation: pattern rotation in degrees.
-    z: persistent layer VALUE, a multiple of 100 from -500 to 900.
-      Default -100 sits below objects. Arbitrary z offsets cannot survive saving.
+    Untinted, a greyscale texture or one drawn as a red colour mask
+    (tileset_diamond, _ornate, _wood_damaged) gets a neutral brown, while one
+    with its own colours (marble, painted tile) is left as is; the reply's
+    texture_greyscale and texture_red_mask say which. Arbitrary z offsets cannot
+    survive saving.
     """
     if points is not None:
         require_points(points, minimum=3)
@@ -3711,18 +4716,92 @@ def place_pattern(
 @tool()
 @one_map
 def build_room(
-    rect: list[float] | None = None,
-    points: list[list[float]] | None = None,
-    wall_asset: str = "",
-    floor: str = "pattern",
-    floor_asset: str = "",
-    floor_category: str = "Simple Tiles",
-    floor_color: str = "",
-    floor_slot: int = 1,
-    wall_type: int = 0,
-    wall_joint: int = 1,
-    snap: str = "",
-    shared_walls: str = "split",
+    rect: Annotated[
+        list[float] | None,
+        Field(
+            description=(
+                "[x, y, w, h] axis-aligned rectangle in woxels. Give rect or points, not both."
+            )
+        ),
+    ] = None,
+    points: Annotated[
+        list[list[float]] | None,
+        Field(
+            description=(
+                "Polygon [[x, y], ...] in woxels, at least 3 points: the wall "
+                "centerline. Give rect or points, not both."
+            )
+        ),
+    ] = None,
+    wall_asset: Annotated[
+        str, Field(description="A Walls asset path; omit for the default wall.")
+    ] = "",
+    floor: Annotated[
+        str,
+        Field(
+            description=(
+                "'pattern' (default; a tiled floor), 'terrain' (paints terrain into"
+                " floor_slot) or 'none' (walls only)."
+            )
+        ),
+    ] = "pattern",
+    floor_asset: Annotated[
+        str,
+        Field(
+            description=(
+                "Floor texture: a pattern asset (see floor_category), or the "
+                "Terrain asset to assign to floor_slot."
+            )
+        ),
+    ] = "",
+    floor_category: Annotated[
+        str,
+        Field(
+            description=(
+                "Pattern bank for floor='pattern' (default 'Simple Tiles'), e.g. "
+                "'Smart Tiles', 'Materials'."
+            )
+        ),
+    ] = "Simple Tiles",
+    floor_color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' hex colour tint for a pattern floor; omitted, greyscale "
+                "or red-mask textures get a neutral brown."
+            )
+        ),
+    ] = "",
+    floor_slot: Annotated[
+        int, Field(description="Terrain slot painted when floor='terrain' (default 1).")
+    ] = 1,
+    wall_type: Annotated[
+        int, Field(description="Wall type: 0 auto (default), 1 manual, 2 cave.")
+    ] = 0,
+    wall_joint: Annotated[
+        int, Field(description="Corner joint: 0 sharp, 1 bevel (default), 2 round.")
+    ] = 1,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none' places exactly as given; 'grid' snaps to the grid; 'auto' "
+                "follows the user's Custom Snap grid. Omit to use their Placements "
+                "setting. See get_snap_settings. A rect gets all four corners on "
+                "the grid."
+            )
+        ),
+    ] = "",
+    shared_walls: Annotated[
+        str,
+        Field(
+            description=(
+                "'split' (default) leaves out boundary an existing same-type wall "
+                "already covers, so adjoining rooms share one wall and a door opens"
+                " in a VTT export; 'keep' always draws the full loop."
+            )
+        ),
+    ] = "split",
 ) -> dict:
     """Build a room in one call: a looped wall AND a matching floor on the SAME path.
 
@@ -3731,19 +4810,11 @@ def build_room(
       rect: [x, y, w, h] axis-aligned rectangle, or
       points: [[x,y], ...] a polygon (>= 3 points), all in woxels (the wall
       centerline; the wall covers the floor's outer edge).
+    With snap, a rect gets all four corners on the grid (on hex, the far one
+    may shift). Without floor_color, a greyscale or red colour mask pattern
+    gets a neutral brown, as in place_pattern.
 
-    wall_asset: a Walls asset path (omit for the default).
-    floor: 'pattern' (a tiled floor; floor_asset + floor_category), 'terrain'
-      (paints terrain into floor_slot; floor_asset assigns the slot texture),
-      or 'none' for walls only.
-    floor_asset: the floor texture. floor_category: pattern bank for floor=
-      'pattern' (e.g. 'Simple Tiles', 'Smart Tiles', 'Materials').
-    floor_color: optional '#rrggbb' tint (pattern floors). Omitted, a greyscale
-      or red colour mask texture gets a neutral brown, as in place_pattern.
-    wall_type: 0=auto, 1=manual, 2=cave. wall_joint: 0=sharp, 1=bevel, 2=round.
-    snap: 'none', 'grid' or 'auto'; see get_snap_settings. A rect
-      gets all four corners on the grid (on hex, the far one may shift).
-    shared_walls: 'split' (default) leaves out the parts of the boundary an
+    shared_walls='split' (default) leaves out the parts of the boundary an
       existing wall on this level already covers, so two rooms side by side
       share ONE wall and a door placed on it opens in a VTT export. Only a
       wall of the same wall_type (and of wall_asset, when given) is shared.
@@ -3855,20 +4926,104 @@ MAX_AVOID_RECTS = 32
 
 @tool()
 def scatter_objects(
-    assets: list[str],
-    rect: list[float],
-    count: int = 12,
-    scale_min: float = 0.9,
-    scale_max: float = 1.1,
-    rotation_min: float = 0.0,
-    rotation_max: float = 360.0,
-    min_gap: float = 0.0,
-    color: str = "",
-    sorting: int = 0,
-    layer: int = 100,
-    seed: int | None = None,
-    wall_margin: float | None = None,
-    avoid_rects: Annotated[list[list[float]] | None, Field(max_length=MAX_AVOID_RECTS)] = None,
+    assets: Annotated[
+        list[str],
+        Field(
+            description=(
+                "One or more Objects asset paths from list_assets; each placement "
+                "picks one at random."
+            )
+        ),
+    ],
+    rect: Annotated[
+        list[float],
+        Field(
+            description=("[x, y, w, h] area in woxels (256 per tile) the objects' centres fall in.")
+        ),
+    ],
+    count: Annotated[
+        int,
+        Field(
+            description=(
+                "How many to place, 1 to 500 (default 12); fewer if min_gap leaves "
+                "no room, and the reply says so."
+            )
+        ),
+    ] = 12,
+    scale_min: Annotated[
+        float, Field(description="Smallest random scale per object, greater than 0 (default 0.9).")
+    ] = 0.9,
+    scale_max: Annotated[
+        float,
+        Field(description="Largest random scale per object, at least scale_min (default 1.1)."),
+    ] = 1.1,
+    rotation_min: Annotated[
+        float, Field(description="Smallest random rotation in degrees (default 0).")
+    ] = 0.0,
+    rotation_max: Annotated[
+        float,
+        Field(
+            description=("Largest random rotation in degrees, at least rotation_min (default 360).")
+        ),
+    ] = 360.0,
+    min_gap: Annotated[
+        float,
+        Field(
+            description=(
+                "Minimum distance in woxels between placements, to stop clumping (default 0)."
+            )
+        ),
+    ] = 0.0,
+    color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' hex colour applied to every placement, baked and never "
+                "changeable; only colourable assets respond."
+            )
+        ),
+    ] = "",
+    sorting: Annotated[
+        int, Field(description="0 draws over, 1 under, other objects on the same layer.")
+    ] = 0,
+    layer: Annotated[
+        int,
+        Field(
+            description=(
+                "Layer VALUE, a multiple of 100 from -500 to 900 (also 1100 with "
+                "the Unofficial Patch), not a menu index. Higher draws above. "
+                "Default 100."
+            )
+        ),
+    ] = 100,
+    seed: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Fixes the arrangement so a run is reproducible; omit for a "
+                "different one each time."
+            )
+        ),
+    ] = None,
+    wall_margin: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Keep each object's drawn art at least this many woxels off every "
+                "wall (0 = may touch, never cross); 0 or more."
+            )
+        ),
+    ] = None,
+    avoid_rects: Annotated[
+        list[list[float]] | None,
+        Field(
+            max_length=MAX_AVOID_RECTS,
+            description=(
+                f"Up to {MAX_AVOID_RECTS} [x, y, w, h] areas no object's art may "
+                "reach into: a path, a doorway, a building."
+            ),
+        ),
+    ] = None,
 ) -> dict:
     """Scatter objects randomly over a rectangular area, with jittered scale and rotation.
 
@@ -3876,29 +5031,13 @@ def scatter_objects(
     rather than placed-at-coordinates: foliage, rubble, crates, clutter, debris.
     Placing twenty objects individually reads as a grid; this does not.
 
-    assets: one or more Objects asset paths from list_assets(category='Objects').
-      Each placement picks one at random, so pass a few related assets for variety.
-    rect: [x, y, w, h] in woxels. 256 woxels = 1 tile.
-    count: how many to place (1-500).
-    scale_min / scale_max: random scale range per object.
-    rotation_min / rotation_max: random rotation range in degrees.
-    min_gap: minimum woxel distance between placements. Use it to stop clumping;
-      too large for the area and you get fewer than `count` (the response says so).
-    color: optional '#rrggbb' applied to every placement, baked at placement
-      and never changeable afterwards. Only colourable assets respond — see
-      place_object.
-    seed: fixes the arrangement so a run is reproducible. Pass one when you want
-      to adjust a single parameter and compare, rather than reshuffling everything.
-    layer: layer VALUE for every placement (multiple of 100, -500..900, or 1100
-      with the Unofficial Patch). Same
-      meaning as in place_object; 100 is the default.
-
-    wall_margin: keep each object's drawn art at least this many woxels off
-      every wall (0 = art may touch, never cross). The rect bounds only
-      centres, so without it a tree's crown lands over a wall.
-    avoid_rects: up to 32 [x, y, w, h] areas no object's art may reach into:
-      a path, a doorway, a building.
-    With either, the reply counts `kept_out` attempts.
+    `color` is baked at placement and never changeable afterwards, and only
+    colourable assets respond (see place_object). Pass a few related assets for
+    variety. Pass a `seed` when you want to
+    adjust a single parameter and compare, rather than reshuffling everything.
+    The rect bounds only centres, so without `wall_margin` a tree's crown lands
+    over a wall. With wall_margin or avoid_rects the reply counts `kept_out`
+    attempts.
 
     Returns the ids placed, how many attempts it took, and a note if it could not
     fit the requested count.
@@ -3955,19 +5094,45 @@ def scatter_objects(
 
 @tool()
 def add_text(
-    text: str,
-    x: float | None = None,
-    y: float | None = None,
-    size: int | None = None,
-    color: str = "",
-    font: str = "",
+    text: Annotated[
+        str,
+        Field(
+            description=(
+                "The label text. On Windows leave out emoji (characters above "
+                "U+FFFF); the request is refused."
+            )
+        ),
+    ],
+    x: Annotated[
+        float | None,
+        Field(
+            description=("X position in woxels (256 per tile); omit x and y for the map center.")
+        ),
+    ] = None,
+    y: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Y position in woxels (256 per tile, y grows down); omit x and y "
+                "for the map center."
+            )
+        ),
+    ] = None,
+    size: Annotated[
+        int | None, Field(description="Font size in points, 1 to 512 (default 32).")
+    ] = None,
+    color: Annotated[
+        str, Field(description="'#rrggbb' hex colour text colour (default black).")
+    ] = "",
+    font: Annotated[
+        str, Field(description="A Dungeondraft font name; omit to keep the default font.")
+    ] = "",
 ) -> dict:
     """Add a text label at a woxel position. Returns the new element id and size.
 
-    size: font size in points (default ~32). color: '#rrggbb' (default black).
-    font: a DD font name; omit to keep the default font.
-    On Windows, leave emoji out: the request is refused and nothing is added,
-    even though the error says it may have run.
+    On Windows, leave out emoji such as 😀 (anything above U+FFFF): the
+    request is refused and nothing is added, even though the error says it
+    may have run. Symbols such as ⚔ go through; the font may not draw them.
     """
     require_finite(x, "x")
     require_finite(y, "y")
@@ -3992,7 +5157,21 @@ def add_text(
 
 
 @tool()
-def generator_options(name: str = "", value: float | None = None) -> dict:
+def generator_options(
+    name: Annotated[
+        str,
+        Field(
+            description=(
+                "Dial to set: Boundary, Complexity or Density. Omit name and value "
+                "to list every dial."
+            )
+        ),
+    ] = "",
+    value: Annotated[
+        float | None,
+        Field(description="New value, within the dial's min..max; required with name."),
+    ] = None,
+) -> dict:
     """Read or set the Map Wizard's generator dials.
 
     Call with no arguments to list them: each dial's current value, min, max and
@@ -4025,15 +5204,41 @@ def generator_options(name: str = "", value: float | None = None) -> dict:
 
 
 @tool()
-def generate_dungeon(design: str = "", floor: int | None = None, wall: int | None = None) -> dict:
+def generate_dungeon(
+    design: Annotated[
+        str,
+        Field(
+            description=(
+                "'Dungeon' (rooms and corridors) or 'Cave' (organic caverns); omit "
+                "to use what the Map Wizard has selected."
+            )
+        ),
+    ] = "",
+    floor: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Floor texture index from generator_options; applied only here, "
+                "because enabling the generator resets it."
+            )
+        ),
+    ] = None,
+    wall: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Wall texture index from generator_options; applied only here, "
+                "because enabling the generator resets it."
+            )
+        ),
+    ] = None,
+) -> dict:
     """Run Dungeondraft's own procedural generator: a whole layout in one call.
 
-    design: "Dungeon" for rooms and corridors, "Cave" for organic caverns.
-      Omit to use whatever the app's Map Wizard currently has selected.
-    floor / wall: texture indices from generator_options. They must be passed
-      HERE rather than set beforehand — enabling the generator resets the
-      wizard's pickers, so a choice made earlier is discarded. Set the numeric
-      dials with generator_options first; those do survive.
+    floor / wall must be passed HERE rather than set beforehand: enabling the
+    generator resets the wizard's pickers, so a choice made earlier is
+    discarded. Set the numeric dials with generator_options first; those do
+    survive.
 
     The response reports the design actually generated, read back from the
     wizard — not the one requested.
@@ -4079,18 +5284,52 @@ def _shape_params(rect: list[float] | None, points: list[list[float]] | None, in
 
 @tool()
 def add_floor(
-    rect: list[float] | None = None,
-    points: list[list[float]] | None = None,
-    invert: bool = False,
-    smart_tile_id: int | None = None,
-    wall_asset: str = "",
-    wall_color: str = "",
-    bevel: bool | None = None,
+    rect: Annotated[
+        list[float] | None,
+        Field(description="[x, y, w, h] rectangle in woxels. Give rect or points, not both."),
+    ] = None,
+    points: Annotated[
+        list[list[float]] | None,
+        Field(
+            description=(
+                "Outline [[x, y], ...] in woxels, for any shape. Give rect or points, not both."
+            )
+        ),
+    ] = None,
+    invert: Annotated[
+        bool,
+        Field(
+            description=("Cut a hole in existing floor instead of adding to it (default false).")
+        ),
+    ] = False,
+    smart_tile_id: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Floor style id (not a name), from "
+                "list_tool_controls('FloorShapeTool'); omit to keep the tool's "
+                "current one."
+            )
+        ),
+    ] = None,
+    wall_asset: Annotated[
+        str,
+        Field(
+            description=(
+                "A Walls asset path for this floor's own border wall; omit to keep "
+                "the tool's current one."
+            )
+        ),
+    ] = "",
+    wall_color: Annotated[
+        str, Field(description="'#rrggbb' hex colour tint for the floor's border wall.")
+    ] = "",
+    bevel: Annotated[
+        bool | None,
+        Field(description="Bevel the border wall's corners; omit to keep the tool's setting."),
+    ] = None,
 ) -> dict:
     """Draw a solid floor shape — the bordered room floors a built map is made of.
-
-    rect: [x, y, w, h] in woxels, or points: [[x,y], ...] for any outline.
-    invert: cut a hole in the floor instead of adding to it.
 
     This is a different system from terrain and from patterns. Terrain is the
     painted ground beneath everything; a pattern is a tiled surface; a floor
@@ -4103,12 +5342,6 @@ def add_floor(
 
     A native floor is not a pattern: it carries its own border WALL and can use
     Dungeondraft's smart tiles. Unset options keep whatever the tool holds.
-
-    smart_tile_id: which floor style. Read the options from
-      list_tool_controls('FloorShapeTool') — they are ids, not names.
-    wall_asset: the Walls asset used for this floor's own border wall.
-    wall_color: hex tint for that border wall.
-    bevel: bevel the border wall's corners.
     """
     params = _shape_params(rect, points, invert)
     if smart_tile_id is not None:
@@ -4123,7 +5356,17 @@ def add_floor(
 
 
 @tool()
-def set_verbose(on: bool = True) -> dict:
+def set_verbose(
+    on: Annotated[
+        bool,
+        Field(
+            description=(
+                "true logs each command before and after it runs; false stops. "
+                "Session only (default true)."
+            )
+        ),
+    ] = True,
+) -> dict:
     """Turn per-command log bracketing on or off inside Dungeondraft.
 
     When on, the mod writes `>>> cmd {args}` before each command and
@@ -4136,7 +5379,9 @@ def set_verbose(on: bool = True) -> dict:
 
 
 @tool()
-def log_marker(text: str) -> dict:
+def log_marker(
+    text: Annotated[str, Field(description="The line to write into Dungeondraft's log.")],
+) -> dict:
     """Write a line into Dungeondraft's log to separate phases of a test run.
 
     Pairs with set_verbose: mark a phase, run some commands, then read the log
@@ -4147,12 +5392,49 @@ def log_marker(text: str) -> dict:
 
 @tool()
 def paint_material(
-    points: list[list[float]],
-    asset: str,
-    size: int = 2,
-    layer: int = -400,
-    smooth: bool = True,
-    erase: bool = False,
+    points: Annotated[
+        list[list[float]],
+        Field(description=("The brush stroke [[x, y], ...] in woxels; one point is a single dab.")),
+    ],
+    asset: Annotated[
+        str, Field(description="A Materials asset path from list_assets(category='Materials').")
+    ],
+    size: Annotated[
+        int,
+        Field(
+            description=(
+                "Brush radius in mesh cells, 1 to 6 (default 2); a cell is about "
+                "one tile. Larger is refused."
+            )
+        ),
+    ] = 2,
+    layer: Annotated[
+        int,
+        Field(
+            description=(
+                "Material layer VALUE, a multiple of 100 from -500 to 900 (default "
+                "-400). -300 and below draw under floors; over a floor use -200 or "
+                "above."
+            )
+        ),
+    ] = -400,
+    smooth: Annotated[
+        bool,
+        Field(
+            description=(
+                "Smooth the patch's edge instead of following the material's own "
+                "texture (default true)."
+            )
+        ),
+    ] = True,
+    erase: Annotated[
+        bool,
+        Field(
+            description=(
+                "Remove this material along the stroke instead of adding it (default false)."
+            )
+        ),
+    ] = False,
 ) -> dict:
     """Paint a MATERIAL patch along a brush stroke. Returns what it painted.
 
@@ -4166,17 +5448,11 @@ def paint_material(
       material  a sculpted patch with its own edge, sitting on top of ground
       water     actual water
 
-    points: the stroke, in woxels. One point is a single dab.
-    asset: a Materials path from list_assets(category='Materials').
-    size: brush radius in mesh CELLS, 1-6 (larger is refused: the engine
-      throws and paints nothing). A cell is typically one tile, so size 6
-      paints roughly twelve tiles across PER DAB. Start at 1-2 and look.
-    layer: which material layer to paint into, -500 to 900 by 100. Materials
-      on different layers stack rather than merge. -300 and below draw UNDER
-      floors (add_floor, build_room); on a floor, paint at -200 or above.
-    smooth: smooth the patch's edge, versus following the material's own
-      texture.
-    erase: remove this material along the stroke instead of adding it.
+    `size` above 6 is refused (the engine throws and paints nothing). A cell is
+    typically one tile, so size 6 paints roughly twelve tiles across PER DAB:
+    start at 1-2 and look. Materials on different layers stack rather than
+    merge; -300 and below draw UNDER floors (add_floor, build_room), so on a
+    floor paint at -200 or above.
 
     The response reports `cell_size_woxels` and `covered_woxels` so the brush
     size can be reasoned about on the ground. There is no "did it land" flag,
@@ -4200,12 +5476,44 @@ def paint_material(
 
 @tool()
 def set_trace_image(
-    path: str = "",
-    scale: float | None = None,
-    opacity: float | None = None,
-    center: bool = False,
-    clear: bool = False,
-    position: list[float] | None = None,
+    path: Annotated[
+        str, Field(description="Absolute path to an image on the machine running Dungeondraft.")
+    ] = "",
+    scale: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Size multiplier for the image; set it so a known distance matches the grid."
+            )
+        ),
+    ] = None,
+    opacity: Annotated[
+        float | None,
+        Field(
+            description=(
+                "0 invisible to 1 opaque; about 0.3 to 0.5 is usually enough to trace over."
+            )
+        ),
+    ] = None,
+    center: Annotated[
+        bool, Field(description="Centre the image on the map (default false).")
+    ] = False,
+    clear: Annotated[
+        bool,
+        Field(
+            description=(
+                "Remove the trace image (default false); do this before the final save_map."
+            )
+        ),
+    ] = False,
+    position: Annotated[
+        list[float] | None,
+        Field(
+            description=(
+                "[x, y] woxels where the image's centre sits, applied after center and scale."
+            )
+        ),
+    ] = None,
 ) -> dict:
     """Put a reference image under the map to trace over. Returns what applied.
 
@@ -4214,15 +5522,10 @@ def set_trace_image(
     your own work reads over it, then build on top — and hide it before the
     final render, because it is a guide, not part of the map.
 
-    path: an ABSOLUTE path to an image on the machine running Dungeondraft.
-    scale: size multiplier. Set it so a known distance on the image matches the
-      grid; guessing here is what makes a traced plan come out the wrong size.
-    opacity: 0 invisible, 1 opaque. Around 0.3-0.5 is usually enough to follow
-      without drowning what you are drawing.
-    center: centre the image on the map.
-    clear: remove the trace image.
-    position: [x, y] in woxels (256 per grid square): where the image's
-      centre sits, applied after center and scale. Centre it, read the reply's
+    Set `scale` so a known distance on the image matches the grid; guessing
+    here is what makes a traced plan come out the wrong size.
+
+    `position` is applied after center and scale. Centre it, read the reply's
       `position`, then set a position that puts a grid line drawn on the image
       on a map grid line. It sets rather than nudges, so repeating the call is
       harmless. A later center moves the image back to the map's centre and
@@ -4313,7 +5616,22 @@ DD2VTT_LIST_LIMIT = 100
 
 
 @tool()
-def inspect_map_file(path: str, compare_to: str = "") -> dict:
+def inspect_map_file(
+    path: Annotated[
+        str,
+        Field(
+            description=(
+                "Absolute path to a .dungeondraft_map file; Dungeondraft need not be running."
+            )
+        ),
+    ],
+    compare_to: Annotated[
+        str,
+        Field(
+            description=("Path to a second map to compare with, e.g. a rebuild and its original.")
+        ),
+    ] = "",
+) -> dict:
     """Summarise a .dungeondraft_map file without opening it. Read-only.
 
     Works with Dungeondraft closed, and on maps the user downloaded or was
@@ -4331,8 +5649,7 @@ def inspect_map_file(path: str, compare_to: str = "") -> dict:
     - `warnings`: each of the above that will cause a visible problem, and
       why `installed` is null if the pack folder could not be read.
 
-    compare_to: a second map to compare with, e.g. a rebuild and its
-      original. `comparison` lists count changes, objects and paths only in
+    With compare_to, `comparison` lists count changes, objects and paths only in
       one map, scale and terrain share changes.
 
     Lists stop at 25 entries per kind; counts are complete.
@@ -4396,6 +5713,57 @@ def _light_blockers(objects: list) -> list[dict]:
     return [add_bounds(dict(o)) for o in objects if o.get("block_light")]
 
 
+# Substrings of the bridge's _edit_refusal texts. Since 1.5.1 it refuses
+# vtt_object_outlines (it stages a level) while edits are paused, a save is in
+# flight or an export renders; none of those says anything is wrong with the
+# map, so the export falls back to boxes instead of failing. A test checks each
+# needle still appears in the bridge source.
+_OUTLINE_REFUSALS = (
+    ("Paused in Dungeondraft", "AI edits were paused in Dungeondraft"),
+    ("Dungeondraft is saving", "Dungeondraft was saving"),
+    ("is still rendering", "another export was rendering"),
+)
+
+
+def _native_object_outlines() -> tuple[list[list[dict[str, float]]] | None, str]:
+    """Dungeondraft's own outlines of the current level's light blockers, and a note.
+
+    Outlines are None from a bridge older than the command or one that refused
+    it just now (paused, saving, exporting): the export then draws each
+    blocker's opaque box instead. The note says why, for the refused case.
+    """
+    try:
+        found = bridge.request("vtt_object_outlines")
+    except BridgeCommandError as error:
+        message = str(error)
+        if message.startswith("unknown cmd"):
+            return None, ""
+        for needle, reason in _OUTLINE_REFUSALS:
+            if needle in message:
+                return None, (
+                    f"Object outlines are each object's drawn-area box, not Dungeondraft's "
+                    f"own, because {reason}. Export again when it is free for the exact outlines."
+                )
+        raise
+    outlines = found.get("outlines")
+    if not isinstance(outlines, list) or not all(
+        isinstance(outline, list)
+        and all(
+            isinstance(p, dict)
+            and all(
+                isinstance(p.get(axis), (int, float))
+                and not isinstance(p.get(axis), bool)
+                and math.isfinite(p[axis])
+                for axis in ("x", "y")
+            )
+            for p in outline
+        )
+        for outline in outlines
+    ):
+        raise BridgeProtocolError("vtt_object_outlines returned malformed outlines")
+    return outlines, ""
+
+
 VTT_SUFFIXES = (".dd2vtt", ".uvtt")
 
 
@@ -4433,11 +5801,48 @@ def _write_json_whole(target: Path, document: Any, overwrite: bool) -> int:
 @tool()
 @one_map
 def export_dd2vtt(
-    path: str = "",
-    ppi: int = 100,
-    grid: bool = False,
-    overwrite: bool = False,
-    timeout: float = 120.0,
+    path: Annotated[
+        str,
+        Field(
+            description=(
+                "Absolute .dd2vtt or .uvtt file to write, in a folder that exists; "
+                "omitted, it goes beside the saved map. An existing file is refused"
+                " unless overwrite=true."
+            )
+        ),
+    ] = "",
+    ppi: Annotated[
+        int,
+        Field(
+            description=(
+                "Pixels per grid square in the image, 10 to 512 (default 100, Foundry's default)."
+            )
+        ),
+    ] = 100,
+    grid: Annotated[
+        bool,
+        Field(
+            description=(
+                "Draw the grid into the image (default false; VTTs usually draw their own)."
+            )
+        ),
+    ] = False,
+    overwrite: Annotated[
+        bool, Field(description="Replace an existing file at path (default false).")
+    ] = False,
+    timeout: Annotated[
+        float, Field(description="Seconds to wait for the render, up to 600 (default 120).")
+    ] = 120.0,
+    native: Annotated[
+        bool,
+        Field(
+            description=(
+                "true has Dungeondraft write the file itself, as its Export window "
+                "does (default false: built here from the same walls, doors, lights "
+                "and outlines)."
+            )
+        ),
+    ] = False,
 ) -> dict:
     """Write the open map as a Universal VTT file (.dd2vtt) for Foundry, Roll20,
     Arkenforge and other VTTs. Read-only for the map.
@@ -4447,14 +5852,14 @@ def export_dd2vtt(
     door, open = a window, which is all a VTT can tell), lights, the ambient
     light, and an outline for each object that blocks light.
 
-    path: absolute .dd2vtt or .uvtt file to write, in a folder that exists
-      (any other extension becomes .dd2vtt). Omitted: beside the saved map,
-      named after it. An existing file is refused unless overwrite=true.
-    ppi: pixels per grid square in the image (Foundry's default is 100).
-    grid: draw the grid into the image; VTTs usually draw their own.
+    Any extension other than .dd2vtt or .uvtt becomes .dd2vtt; omitted, `path`
+    is beside the saved map, named after it.
 
-    Object outlines are the drawn area's bounding box, coarser than
-    Dungeondraft's own export. Check `vtt_reversed_portals` from
+    Object outlines are Dungeondraft's own; an older bridge without
+    vtt_object_outlines falls back to each object's drawn-area box.
+    native=true has Dungeondraft write the whole file, as its Export window
+    does; the reply is the same.
+    Check `vtt_reversed_portals` from
     validate_floorplan first: a door left open arrives as a window.
     """
     if isinstance(ppi, bool) or not isinstance(ppi, int) or not 10 <= ppi <= 512:
@@ -4480,6 +5885,26 @@ def export_dd2vtt(
         raise ValidationError(f"{target.parent} is not a folder that exists; create it first")
     if target.is_dir() or (target.exists() and not overwrite):
         raise ValidationError(f"{target} exists; pass overwrite=true to replace it")
+    if native:
+        try:
+            started = bridge.request(
+                "export_map",
+                name=f"export-{uuid4().hex}.dd2vtt",
+                ppi=ppi,
+                format="dd2vtt",
+                grid=grid,
+            )
+        except BridgeCommandError as error:
+            if "unknown format" in str(error).lower():
+                raise ValidationError(
+                    "this bridge predates native export (it does not know the dd2vtt "
+                    "format): install the 1.5.1 bridge, or export with native=false"
+                ) from error
+            raise
+        settled = _wait_for_operation(str(started["operation_id"]), timeout)
+        _require_completed(settled)
+        native_doc = _wait_for_json(_capture_path(settled.get("path")), timeout=10.0)
+        return _vtt_summary(target, native_doc, _write_json_whole(target, native_doc, overwrite))
     width, height = (int(v) for v in status.get("map_size_woxels") or [0, 0])
 
     # A truncated read would make a file with missing sight lines and a normal
@@ -4487,7 +5912,15 @@ def export_dd2vtt(
     walls, wall_cover = _read_all("walls", include_points=True)
     portals, portal_cover = _read_all("portals")
     lights, light_cover = _read_all("lights")
-    objects, object_cover = _read_all("objects", include_bounds=True)
+    objects, object_cover = _read_all("objects")
+    # Dungeondraft's own outlines need no per-object bounds, which cost the
+    # bridge an image decode per texture; only an older bridge's boxes do.
+    outlines = None
+    outline_note = ""
+    if any(o.get("block_light") for o in objects):
+        outlines, outline_note = _native_object_outlines()
+        if outlines is None:
+            objects, object_cover = _read_all("objects", include_bounds=True)
     covers = [wall_cover, portal_cover, light_cover, object_cover]
     short = _coverage_shortfall(covers)
     if short:
@@ -4502,7 +5935,7 @@ def export_dd2vtt(
         )
     for light in lights:
         _light_in_editor_units(light)
-    blockers = _light_blockers(objects)
+    blockers = _light_blockers(objects) if outlines is None else []
 
     started = bridge.request(
         "export_map",
@@ -4513,6 +5946,7 @@ def export_dd2vtt(
         grid=grid,
     )
     settled = _wait_for_operation(str(started["operation_id"]), timeout)
+    _require_completed(settled)
     image = _wait_for_file(_capture_path(settled.get("path")), timeout=10.0)
     document = uvtt.build(
         size_tiles=(width / uvtt.WOXELS_PER_GRID, height / uvtt.WOXELS_PER_GRID),
@@ -4523,24 +5957,46 @@ def export_dd2vtt(
         blockers=blockers,
         ambient=status.get("ambient_light"),
         image_png=image,
+        object_outlines=outlines,
     )
-    size = _write_json_whole(target, document, overwrite)
+    summary = _vtt_summary(target, document, _write_json_whole(target, document, overwrite))
+    if outline_note:
+        summary["note"] = outline_note
+    return summary
+
+
+def _require_completed(settled: dict) -> None:
+    """Refuse an export that settled without a file, with the bridge's reason."""
+    if settled.get("state") != "completed":
+        raise ValidationError(
+            f"export {settled.get('operation_id')} {settled.get('state')}: "
+            f"{settled.get('error') or 'no reason reported'}"
+        )
+
+
+def _vtt_summary(target: Path, document: dict[str, Any], size: int) -> dict[str, Any]:
+    """What export_dd2vtt reports about the file it wrote."""
+    resolution = document.get("resolution") or {}
     return {
         "path": str(target),
         "bytes": size,
-        "map_size_tiles": document["resolution"]["map_size"],
-        "pixels_per_grid": ppi,
-        "line_of_sight": len(document["line_of_sight"]),
-        "portals": len(document["portals"]),
-        "lights": len(document["lights"]),
-        "objects_line_of_sight": len(document["objects_line_of_sight"]),
-        "ambient_light": document["environment"]["ambient_light"],
+        "map_size_tiles": resolution.get("map_size"),
+        "pixels_per_grid": resolution.get("pixels_per_grid"),
+        "line_of_sight": len(document.get("line_of_sight") or []),
+        "portals": len(document.get("portals") or []),
+        "lights": len(document.get("lights") or []),
+        "objects_line_of_sight": len(document.get("objects_line_of_sight") or []),
+        "ambient_light": (document.get("environment") or {}).get("ambient_light"),
     }
 
 
 def _latest_export(name: str) -> Path:
     """The export capture to sample: one named, or the newest."""
-    exports = [p for p in _generated_capture_files() if p.name.startswith("export-")]
+    exports = [
+        p
+        for p in _generated_capture_files()
+        if p.name.startswith("export-") and p.suffix != ".dd2vtt"
+    ]
     if name and name != "latest":
         exports = [p for p in exports if p.name == name]
         if not exports:
@@ -4552,10 +6008,43 @@ def _latest_export(name: str) -> Path:
 
 @tool()
 def sample_colors(
-    points: Annotated[list[list[float]], Field(max_length=colors.MAX_POINTS)],
-    dd2vtt: str = "",
-    export: str = "latest",
-    radius: float = 32.0,
+    points: Annotated[
+        list[list[float]],
+        Field(
+            max_length=colors.MAX_POINTS,
+            description=(
+                f"Up to {colors.MAX_POINTS} [x, y] map positions in woxels to read, "
+                "on the surfaces you want to compare."
+            ),
+        ),
+    ],
+    dd2vtt: Annotated[
+        str,
+        Field(
+            description=(
+                "Path to the Universal VTT export the map was rebuilt from; its "
+                "image is the source."
+            )
+        ),
+    ] = "",
+    export: Annotated[
+        str,
+        Field(
+            description=(
+                "'latest' (default) samples your newest export_map render; or name "
+                "an export file; '' skips it."
+            )
+        ),
+    ] = "latest",
+    radius: Annotated[
+        float,
+        Field(
+            description=(
+                "Half-width in woxels of the square averaged around each point "
+                "(default 32); keep it inside one surface."
+            )
+        ),
+    ] = 32.0,
 ) -> dict:
     """Read the mean colour at map points, to match tints by number, not by eye.
 
@@ -4563,15 +6052,10 @@ def sample_colors(
     points (a floor patch, a wall, each rug) and adjust tints until max_diff
     is a few levels. Tints judged by eye came out 10-20% too saturated.
 
-    points: up to 64 [x, y] map woxels, on what you want to compare.
-    dd2vtt: path to the Universal VTT export the map was rebuilt from. Its
-      image is the source, aligned as import_dd2vtt placed it.
-    export: 'latest' samples your newest export_map render, or name an
-      export file; '' skips it. Export with grid=False at the source's
-      pixels-per-grid (source_ppg in the reply), after each tint change:
-      with the grid drawn, identical floors differed by up to 22 levels.
-    radius: half-width in woxels of the square averaged around each point
-      (default 32, an eighth of a tile). Keep it inside one surface.
+    The dd2vtt image is the source, aligned as import_dd2vtt placed it. Export
+    with grid=False at the source's pixels-per-grid (source_ppg in the reply),
+    after each tint change: with the grid drawn, identical floors differed by
+    up to 22 levels.
 
     Returns each point's colour per source and, with both, diff_rgb (export
     minus source, per channel: positive is lighter or more of that channel)
@@ -4633,18 +6117,61 @@ def sample_colors(
 
 @tool()
 def import_dd2vtt(
-    path: str,
-    confirm: bool = False,
-    resize: bool = False,
-    trace: bool = True,
-    walls: bool = True,
-    portals: bool = True,
-    lights: bool = True,
-    ambient: bool = True,
-    wall_asset: str = "",
-    wall_color: str = "",
-    portal_asset: str = DD2VTT_DOOR,
-    window_asset: str = DD2VTT_WINDOW,
+    path: Annotated[str, Field(description="Absolute path to a .dd2vtt Universal VTT file.")],
+    confirm: Annotated[
+        bool,
+        Field(
+            description=(
+                "false (default) only reads the file and reports what would happen;"
+                " true rebuilds it on the open map."
+            )
+        ),
+    ] = False,
+    resize: Annotated[
+        bool, Field(description="Resize the open map to the export's size first (default false).")
+    ] = False,
+    trace: Annotated[
+        bool, Field(description="Place the export's image as a trace under the map (default true).")
+    ] = True,
+    walls: Annotated[bool, Field(description="Rebuild the export's walls (default true).")] = True,
+    portals: Annotated[
+        bool, Field(description="Rebuild the export's doors and windows (default true).")
+    ] = True,
+    lights: Annotated[
+        bool, Field(description="Rebuild the export's lights (default true).")
+    ] = True,
+    ambient: Annotated[
+        bool, Field(description="Set the ambient light from the export (default true).")
+    ] = True,
+    wall_asset: Annotated[
+        str, Field(description="A Walls asset path for rebuilt walls; empty uses the default wall.")
+    ] = "",
+    wall_color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' hex colour tint for the walls, matched to the trace; "
+                "empty takes Dungeondraft's default dark grey."
+            )
+        ),
+    ] = "",
+    portal_asset: Annotated[
+        str,
+        Field(
+            description=(
+                "Portals asset path for closed (door) portals; defaults to Dungeondraft's door_01."
+            )
+        ),
+    ] = DD2VTT_DOOR,
+    window_asset: Annotated[
+        str,
+        Field(
+            description=(
+                "Portals asset path for open (window) portals; defaults to "
+                "Dungeondraft's window_02."
+            )
+        ),
+    ] = DD2VTT_WINDOW,
 ) -> dict:
     """Rebuild a Universal VTT export (.dd2vtt) on the open map.
 
@@ -4666,10 +6193,9 @@ def import_dd2vtt(
     first. A region export is cropped to its region. Build on a new map:
     portals mount on the nearest wall, existing walls included.
 
-    wall_color: hex tint for the walls, matched to the trace. Empty takes
-    Dungeondraft's default wall tint, a dark grey, so light walls such as
-    sandstone come out dark. Set it here: changing it later means redrawing
-    the walls and re-adding their doors.
+    Set `wall_color` here: left empty it is Dungeondraft's dark grey, so light
+    walls such as sandstone come out dark, and changing it later means
+    redrawing the walls and re-adding their doors.
 
     One checkpoint, "import_dd2vtt", precedes the edits:
     rollback_checkpoint("import_dd2vtt") undoes them, except a resize, the
@@ -4866,13 +6392,30 @@ def get_map_style() -> dict:
 
 
 @tool()
-def set_map_style(building_wear: str | None = None, grid_style: str | None = None) -> dict:
+def set_map_style(
+    building_wear: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Wear effect on building floors and walls across every level: none,"
+                " dust, grime, noise or scratched; omit to keep the current one."
+            )
+        ),
+    ] = None,
+    grid_style: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Grid line pattern: dashes, dotted, narrow_line or thick_line; omit"
+                " to keep the current one. Does not toggle grid visibility."
+            )
+        ),
+    ] = None,
+) -> dict:
     """Set optional finishing effects across the map, as one undoable edit.
 
-    building_wear: none, dust, grime, noise, scratched. Applies to building
-      floors/walls across every level; use only when that global effect fits.
-    grid_style: dashes, dotted, narrow_line, thick_line. Changes the grid's
-      line pattern, not whether the grid is visible or included in an export.
+    Building wear applies across every level; use it only when that global
+    effect fits.
 
     Omitted fields keep their current values. Both fields are validated before
     editing, and the response reads actual world textures. Use get_map_style
@@ -4895,22 +6438,42 @@ def set_map_style(building_wear: str | None = None, grid_style: str | None = Non
 
 @tool()
 def set_water_style(
-    deep_color: str = "",
-    shallow_color: str = "",
-    blend_distance: float | None = None,
-    border: bool | None = None,
+    deep_color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' hex colour for the body of the water, e.g. '#12304f'; "
+                "empty leaves it unchanged."
+            )
+        ),
+    ] = "",
+    shallow_color: Annotated[
+        str,
+        Field(
+            description=("'#rrggbb' hex colour for the water's edge; empty leaves it unchanged.")
+        ),
+    ] = "",
+    blend_distance: Annotated[
+        float | None,
+        Field(
+            description=(
+                "How far in woxels the shallow colour reaches from the shoreline, 0"
+                " or more; omit to leave it unchanged."
+            )
+        ),
+    ] = None,
+    border: Annotated[
+        bool | None, Field(description="Draw the shoreline border; omit to leave it unchanged.")
+    ] = None,
 ) -> dict:
     """Style this level's water: what KIND of water it is. Returns the result.
 
     Geometry first (add_water), then this. A muddy river, a clear shallow, a
     peat swamp and a deep cold pool are the same mesh with different colour.
 
-    deep_color / shallow_color: hex, e.g. '#12304f'. Deep is the body, shallow
-      is the edge; the gap between them is most of the character.
-    blend_distance: how far the shallow colour reaches in from the shoreline.
-      Small is an abrupt drop-off, large is a gradual wade.
-    border: draw the shoreline border. Off suits a swamp or a flooded floor
-      where the edge should be indefinite.
+    Deep is the body and shallow the edge; the gap between them is most of the
+    character. A small blend_distance is an abrupt drop-off, a large one a
+    gradual wade. Turning off the border suits a swamp or a flooded floor.
 
     Per LEVEL: every body of water on this level is restyled, and water drawn
     later on a level whose bodies share one style takes that style too. The
@@ -4940,12 +6503,21 @@ def set_water_style(
 
 
 @tool()
-def set_terrain_blending(enabled: bool) -> dict:
+def set_terrain_blending(
+    enabled: Annotated[
+        bool,
+        Field(
+            description=(
+                "true for smooth blending between slots, false for textured "
+                "blending that follows the material's own texture."
+            )
+        ),
+    ],
+) -> dict:
     """Choose how terrain slots blend into one another on this level.
 
-    enabled: True for smooth blending (slots fade into each other), False for
-      textured (the blend follows the material's own texture, giving a grainier,
-      more natural seam).
+    Smooth blending fades slots into each other; textured follows the
+    material's own texture, giving a grainier, more natural seam.
 
     This is a per-level setting that affects every terrain edge already painted,
     not just the next one, so choose it before painting rather than after.
@@ -4957,15 +6529,33 @@ def set_terrain_blending(enabled: bool) -> dict:
 
 @tool()
 def get_terrain(
-    rect: list[float] | None = None,
-    samples: int = 16,
-    render: bool = False,
-    at: list[float] | None = None,
+    rect: Annotated[
+        list[float] | None,
+        Field(description="[x, y, w, h] area in woxels to sample; omit for the whole map."),
+    ] = None,
+    samples: Annotated[
+        int,
+        Field(description=("Grid resolution per side, 2 to 64 (default 16, which is 256 points).")),
+    ] = 16,
+    render: Annotated[
+        bool,
+        Field(
+            description=(
+                "Also report how the GPU draws it (shader, bound textures, and CPU "
+                "and GPU weights at `at`); default false."
+            )
+        ),
+    ] = False,
+    at: Annotated[
+        list[float] | None,
+        Field(
+            description=(
+                "[x, y] woxel point whose CPU and GPU weights are reported when render is true."
+            )
+        ),
+    ] = None,
 ) -> dict:
     """Read the terrain back: sample the painted terrain on a grid.
-
-    rect: [x, y, w, h] in woxels; omit for the whole map.
-    samples: grid resolution per side, 2-64 (16 = 256 points).
 
     Returns a `weights` grid, row-major from the rect's top-left. Each point is
     [slot0, slot1, slot2, slot3], read directly from the splat image's RGBA
@@ -4988,8 +6578,7 @@ def get_terrain(
     confirm a fill or paint landed where you meant, and to see what ground you
     inherited on a map you did not build.
 
-    render: also report how the GPU draws it (shader, bound textures, and at
-      `at` = [x, y] the CPU and GPU weights), for ground that reads wrong.
+    Use `render` for ground that reads wrong.
     """
     if rect is not None:
         require_rect(rect)
@@ -5005,14 +6594,60 @@ def get_terrain(
 
 
 @tool()
-def set_terrain_slot(asset: str, slot: int = 0) -> dict:
-    """Assign a Terrain asset to a terrain slot index so it can be filled/painted with that slot."""
+def set_terrain_slot(
+    asset: Annotated[
+        str, Field(description="A Terrain asset path from list_assets(category='Terrain').")
+    ],
+    slot: Annotated[
+        int,
+        Field(
+            description=(
+                "Terrain slot to assign, 0 to 7 (default 0); slot 0 is the base and"
+                " slots 4-7 are expanded automatically."
+            )
+        ),
+    ] = 0,
+) -> dict:
+    """Assign a Terrain texture to one of the level's eight terrain slots (0-7).
+
+    Replaces whatever texture the slot held, so ground already painted with that
+    slot changes look at once; the painted weights do not move. Slot 0 is the
+    base that shows wherever slots 1-3 leave ground unclaimed. Slots 4-7 are
+    expanded on demand: assigning to one switches the level to the eight-slot
+    blend, and they must hold a texture before they can be painted.
+
+    It paints nothing itself. Use it to prepare a slot for paint_terrain,
+    paint_path or fill_region; to set the base ground use
+    fill_terrain(asset=...), and to paint with a texture in one step pass
+    asset= to fill_region, paint_terrain or paint_path, which assign it first.
+    It is not undoable (the reply says undoable: false), so note what the slot
+    held (get_terrain reports `slots`) before replacing it. Returns the slot.
+    """
     require_choice(slot, list(range(8)), "slot")
     return bridge.request("set_terrain_slot", asset=asset, slot=slot)
 
 
 @tool()
-def fill_terrain(slot: int = 0, asset: str = "") -> dict:
+def fill_terrain(
+    slot: Annotated[
+        int,
+        Field(
+            description=(
+                "Terrain slot 0 to 7 (default 0). Slot 0 is the base; slots 4-7 "
+                "need a texture first (asset= or set_terrain_slot)."
+            )
+        ),
+    ] = 0,
+    asset: Annotated[
+        str,
+        Field(
+            description=(
+                "Terrain asset path to assign to the slot first; omit to use the "
+                "slot's current texture."
+            )
+        ),
+    ] = "",
+) -> dict:
     """Flood-fill the whole current level with a terrain slot.
 
     If asset is given, it is assigned to the slot first.
@@ -5030,20 +6665,49 @@ def fill_terrain(slot: int = 0, asset: str = "") -> dict:
 
 @tool()
 def fill_region(
-    rect: list[float] | None = None,
-    points: Annotated[list[list[float]] | None, Field(max_length=2000)] = None,
-    slot: int = 0,
-    asset: str = "",
-    rate: float = 1.0,
+    rect: Annotated[
+        list[float] | None,
+        Field(description="[x, y, w, h] rectangle in woxels. Give rect or points, not both."),
+    ] = None,
+    points: Annotated[
+        list[list[float]] | None,
+        Field(
+            max_length=2000,
+            description=(
+                "Polygon [[x, y], ...] in woxels, 3 to 2000 points; split a larger "
+                "outline into polygons that share edges. Give rect or points, not "
+                "both."
+            ),
+        ),
+    ] = None,
+    slot: Annotated[
+        int,
+        Field(
+            description=(
+                "Terrain slot 0 to 7 (default 0). Slot 0 is the base; slots 4-7 "
+                "need a texture first (asset= or set_terrain_slot)."
+            )
+        ),
+    ] = 0,
+    asset: Annotated[
+        str,
+        Field(
+            description=(
+                "Terrain asset path to assign to the slot first; omit to use its current texture."
+            )
+        ),
+    ] = "",
+    rate: Annotated[
+        float,
+        Field(description="Paint strength 0 to 1 (default 1, fully replacing what is there)."),
+    ] = 1.0,
 ) -> dict:
     """Fill only a region with a terrain slot (e.g. floor a single room), in woxel coords.
 
-    Unlike fill_terrain (whole level), this paints inside a shape. Provide ONE of:
-      rect: [x, y, w, h] axis-aligned rectangle, or
-      points: [[x,y], ...] a polygon (3 to 2000 points). Split a larger outline
-        into polygons that share edges; a shared edge paints each pixel once.
-    asset: optional Terrain asset to assign to the slot first.
-    rate: paint strength 0..1 (1 = fully replace). Undoable via undo().
+    Unlike fill_terrain (whole level), this paints inside a shape: give rect or
+    points (a polygon of 3 to 2000 points). Split a larger outline into
+    polygons that share edges; a shared edge paints each pixel once. Undoable
+    via undo().
     """
     if points is not None:
         require_points(points, minimum=3)
@@ -5063,18 +6727,47 @@ def fill_region(
 
 @tool()
 def paint_terrain(
-    slot: int = 0,
-    x: float | None = None,
-    y: float | None = None,
-    radius: float = 64.0,
-    rate: float = 1.0,
-    asset: str = "",
+    slot: Annotated[
+        int,
+        Field(
+            description=(
+                "Terrain slot 0 to 7 (default 0). Slot 0 is the base; slots 4-7 "
+                "need a texture first (asset= or set_terrain_slot)."
+            )
+        ),
+    ] = 0,
+    x: Annotated[
+        float | None,
+        Field(description="Brush centre X in woxels; omit x and y for the map center."),
+    ] = None,
+    y: Annotated[
+        float | None,
+        Field(description="Brush centre Y in woxels; omit x and y for the map center."),
+    ] = None,
+    radius: Annotated[
+        float, Field(description="Brush radius in woxels (default 64), greater than 0.")
+    ] = 64.0,
+    rate: Annotated[
+        float,
+        Field(
+            description=(
+                "Peak strength 0 to 1 at the centre, falling off smoothly to the rim (default 1)."
+            )
+        ),
+    ] = 1.0,
+    asset: Annotated[
+        str,
+        Field(
+            description=(
+                "Terrain asset path to assign to the slot first; omit to use its current texture."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Paint a soft circular terrain brush of a slot at a woxel position.
 
-    radius: brush radius in woxels. rate: peak strength 0..1 at the center, with
-    a smooth falloff to the rim so strokes blend. asset: optional Terrain asset
-    to assign to the slot first (else set it with set_terrain_slot). Undoable.
+    Strokes blend because strength falls off smoothly to the rim. Without
+    `asset`, set the slot's texture with set_terrain_slot. Undoable.
     For a hard-edged region instead of a brush, use fill_region.
     """
     require_finite(x, "x")
@@ -5094,26 +6787,51 @@ def paint_terrain(
 
 @tool()
 def paint_path(
-    points: list[list[float]],
-    slot: int = 0,
-    radius: float = 96.0,
-    rate: float = 1.0,
-    asset: str = "",
+    points: Annotated[
+        list[list[float]],
+        Field(
+            description=(
+                "Corners [[x, y], ...] in woxels the stroke runs through, at least 2 points."
+            )
+        ),
+    ],
+    slot: Annotated[
+        int,
+        Field(
+            description=(
+                "Terrain slot 0 to 7 (default 0). Slot 0 is the base; slots 4-7 "
+                "need a texture first (asset= or set_terrain_slot)."
+            )
+        ),
+    ] = 0,
+    radius: Annotated[
+        float, Field(description="Half-width of the stroke in woxels (default 96).")
+    ] = 96.0,
+    rate: Annotated[
+        float,
+        Field(description="Peak strength 0 to 1 with a soft falloff to the edges (default 1)."),
+    ] = 1.0,
+    asset: Annotated[
+        str,
+        Field(
+            description=(
+                "A TERRAIN asset path (not a Paths one) to assign to the slot "
+                "first; omit to use its current texture."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Paint a continuous terrain stroke (a road/trail) along a polyline in one call.
 
     asset is a TERRAIN asset, not a Paths one — this paints ground, it does not
     lay a Paths element. Use draw_path for that.
 
-    points: a list of [x, y] woxel corners the path runs through (>= 2). The
-    bridge rasterizes a uniform ribbon of constant width by measuring each
+    The bridge rasterizes a uniform ribbon of constant width by measuring each
     pixel's distance to the nearest segment, so the route comes out smooth with
     clean edges — no gaps or double-painted overlaps. Prefer this over stamping
     many paint_terrain dabs for any line/road.
 
-    radius: half-width of the stroke in woxels. rate: peak strength 0..1 with a
-    soft falloff to the edges so it blends. asset: optional Terrain asset to
-    assign to the slot first (else set it with set_terrain_slot). Undoable.
+    Without `asset`, set the slot's texture with set_terrain_slot. Undoable.
     """
     require_points(points, minimum=2)
     require_choice(slot, list(range(8)), "slot")
@@ -5127,6 +6845,12 @@ def paint_path(
 def get_cave() -> dict:
     """Read the selected level's cave floor/entrance cell counts and actual colours.
 
+    Read-only. Returns the level id, `bitmap_size`, `cell_size_woxels`,
+    `floor_cells`, `entrance_cells`, and `ground_color` and `wall_color` as
+    '#rrggbb'. Use it to check what dig_cave, clear_caves or set_cave_entrance
+    did (a cell count in place of a screenshot) and to read tints before
+    changing them. It refuses a level with no cave mesh.
+
     Entrances are a separate blast mask that removes rocky borders; they do not
     carve floor. Counts describe bitmap cells, not distinct rooms or openings.
     """
@@ -5134,7 +6858,31 @@ def get_cave() -> dict:
 
 
 @tool()
-def set_cave_entrance(x: float, y: float, radius: float = 256.0, open: bool = True) -> dict:
+def set_cave_entrance(
+    x: Annotated[
+        float, Field(description="Centre X in woxels, at an existing cave edge and inside the map.")
+    ],
+    y: Annotated[
+        float, Field(description="Centre Y in woxels, at an existing cave edge and inside the map.")
+    ],
+    radius: Annotated[
+        float,
+        Field(
+            description=(
+                "Half-width in woxels, greater than 0 and at most 2048 (default "
+                "256); rounded to cave cells."
+            )
+        ),
+    ] = 256.0,
+    open: Annotated[
+        bool,
+        Field(
+            description=(
+                "true (default) opens the border; false restores it by removing the blast mask."
+            )
+        ),
+    ] = True,
+) -> dict:
     """Open or restore a circular section of cave border, as one undoable edit.
 
     Place the centre at an existing cave edge in woxels. radius is the half-width
@@ -5154,25 +6902,40 @@ def set_cave_entrance(x: float, y: float, radius: float = 256.0, open: bool = Tr
 
 @tool()
 def dig_cave(
-    points: list[list[float]],
-    radius: float = 256.0,
-    dig: bool = True,
-    ground_color: str = "",
-    wall_color: str = "",
-    texture: str = "",
+    points: Annotated[
+        list[list[float]],
+        Field(
+            description=(
+                "Path [[x, y], ...] in woxels, at least 1 point; one point digs a "
+                "chamber, several a connected tunnel."
+            )
+        ),
+    ],
+    radius: Annotated[
+        float, Field(description="Half-width in woxels (default 256, about a tile).")
+    ] = 256.0,
+    dig: Annotated[
+        bool, Field(description="true (default) carves open cave; false fills it back to rock.")
+    ] = True,
+    ground_color: Annotated[
+        str,
+        Field(description=("'#rrggbb' hex colour for the cave floor; empty leaves it unchanged.")),
+    ] = "",
+    wall_color: Annotated[
+        str, Field(description="'#rrggbb' hex colour for the cave wall; empty leaves it unchanged.")
+    ] = "",
+    texture: Annotated[
+        str, Field(description="Caves floor asset path, from list_assets(category='Caves').")
+    ] = "",
 ) -> dict:
     """Carve a cave along a path with the Cave Brush (the dig/blast tool).
 
     Dungeondraft caves are a separate layer: you dig open floor out of solid
     rock, and DD auto-generates the rocky wall border + debris around the opening.
 
-    points: a list of [x, y] woxel points the cave runs through (>= 1). A single
-    point digs one circular chamber; multiple points dig a connected tunnel
-    (rasterized as a constant-width ribbon, like paint_path). radius: half-width
-    in woxels (default 256 = ~1 tile). dig: True carves open cave; False fills it
-    back to rock. ground_color / wall_color: optional cave floor/wall tints
-    ("#rrggbb"). texture: optional Caves floor asset (see
-    list_assets(category="Caves")). The mesh rebuilds automatically.
+    A single point digs one circular chamber; multiple points dig a connected
+    tunnel (rasterized as a constant-width ribbon, like paint_path). The mesh
+    rebuilds automatically.
     """
     # One point is a single circular chamber — documented three lines above,
     # implemented in the mod, and broken by requiring two.
@@ -5191,23 +6954,34 @@ def dig_cave(
 
 @tool()
 def add_water(
-    rect: list[float] | None = None,
-    points: list[list[float]] | None = None,
-    invert: bool = False,
+    rect: Annotated[
+        list[float] | None,
+        Field(
+            description=(
+                "[x, y, w, h] rectangle in woxels, for a pool. Give rect or points, not both."
+            )
+        ),
+    ] = None,
+    points: Annotated[
+        list[list[float]] | None,
+        Field(
+            description=(
+                "Shoreline outline [[x, y], ...] in woxels, at least 3 points; it "
+                "closes automatically. Give rect or points, not both."
+            )
+        ),
+    ] = None,
+    invert: Annotated[
+        bool,
+        Field(description=("Erase water inside the outline instead of adding it (default false).")),
+    ] = False,
 ) -> dict:
     """Add a body of water — a pond, pool, river bend, moat, or flooded room.
 
-    rect: [x, y, w, h] in woxels, or points: [[x,y], ...] for a shoreline.
-    invert: erase water inside the outline instead of adding it. Water is a
-      layer, not an object — there is nothing to select and delete — so this is
-      how you take a pond back or cut an island out of one.
-
     Water is a polygon layer, not a brush stroke: you give it a closed outline
-    and the whole enclosed area becomes water. Give exactly one of:
-
-    rect: [x, y, w, h] in woxels, for a rectangular pool.
-    points: [[x, y], ...] with at least 3 points, for an irregular shape — a
-      pond, a river bend, a cave lake. The outline closes automatically.
+    (rect or points) and the whole enclosed area becomes water. It is a layer,
+    not an object, so there is nothing to select and delete: `invert` is how you
+    take a pond back or cut an island out of one.
 
     Call it repeatedly to build up several separate bodies of water. When the
     level's existing water shares one style (set_water_style), new water takes
@@ -5217,7 +6991,9 @@ def add_water(
 
 
 @tool()
-def set_ambient_light(color: str) -> dict:
+def set_ambient_light(
+    color: Annotated[str, Field(description="'#rrggbb' ambient light colour for the whole map.")],
+) -> dict:
     """Set the map's ambient light colour — the single biggest lever on mood.
 
     A cold blue-grey reads as night or a dungeon; warm amber reads as lamplight
@@ -5230,8 +7006,6 @@ def set_ambient_light(color: str) -> dict:
     It is also functional, not just cosmetic: Universal VTT exports carry
     lighting into Foundry and similar tools, so this affects the map at its
     destination.
-
-        color: '#rrggbb'.
     """
     require_hex_color(color, "color")
     if not color:
@@ -5240,7 +7014,17 @@ def set_ambient_light(color: str) -> dict:
 
 
 @tool()
-def list_prefabs(set: str = "") -> dict:
+def list_prefabs(
+    set: Annotated[
+        str,
+        Field(
+            description=(
+                "Prefab set to switch to before listing (see `sets` in the "
+                "response); omit to list the current one."
+            )
+        ),
+    ] = "",
+) -> dict:
     """List Dungeondraft's pre-composed prefabs — furnished groups, ready to place.
 
     Prefabs are whole assemblies rather than single objects: a market stall, a
@@ -5249,8 +7033,6 @@ def list_prefabs(set: str = "") -> dict:
     it looks composed because a human composed it.
 
     Returns the available `sets`, the `current_set`, and the `prefabs` in it.
-
-    set: switch to this set before listing (see `sets` in the response).
     """
     params = {"set": set} if set else {}
     return bridge.request("list_prefabs", **params)
@@ -5258,12 +7040,35 @@ def list_prefabs(set: str = "") -> dict:
 
 @tool()
 def place_prefab(
-    name: str,
-    set: str = "",
-    x: float | None = None,
-    y: float | None = None,
-    rotation: float = 0.0,
-    snap: str = "",
+    name: Annotated[str, Field(description="Exact prefab name from list_prefabs.")],
+    set: Annotated[
+        str, Field(description="Prefab set to switch to first; omit to use the current one.")
+    ] = "",
+    x: Annotated[
+        float | None,
+        Field(
+            description=(
+                "X woxel to centre the prefab on; pass x and y together. Without "
+                "them it lands where its author saved it."
+            )
+        ),
+    ] = None,
+    y: Annotated[
+        float | None, Field(description="Y woxel to centre the prefab on; pass x and y together.")
+    ] = None,
+    rotation: Annotated[
+        float, Field(description="Degrees to turn the whole prefab about its centre (default 0).")
+    ] = 0.0,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "Snap for the centre x, y. 'none' places exactly as given; 'grid' "
+                "snaps to the grid; 'auto' follows the user's Custom Snap grid. "
+                "Omit to use their Placements setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Place one of Dungeondraft's pre-composed prefabs by name.
 
@@ -5278,12 +7083,6 @@ def place_prefab(
     lands there, and `placement` in the response reports what moved. If it
     still lands wrong, undo() removes the whole prefab in one step while it is
     the latest operation.
-
-    name: exact prefab name from list_prefabs.
-    set: optionally switch set first.
-    x, y: woxel point to centre the prefab on. Pass both or neither.
-    rotation: degrees to turn the whole prefab about its centre.
-    snap: snaps the centre x, y; see get_snap_settings.
 
     Placement transforms walls with their mounted portals, paths, roofs,
     patterns, objects, lights, freestanding portals, and text anchors (labels
@@ -5313,15 +7112,23 @@ def place_prefab(
 
 
 @tool()
-def list_tool_controls(tool: str) -> dict:
+def list_tool_controls(
+    tool: Annotated[
+        str,
+        Field(
+            description=(
+                "Dungeondraft tool name, e.g. 'SelectTool', 'PrefabTool', "
+                "'FloorShapeTool', 'MaterialBrush', 'MapSettings', 'Environment', "
+                "'LightTool', 'TraceImage'."
+            )
+        ),
+    ],
+) -> dict:
     """List a Dungeondraft tool's UI controls — its real, operable surface.
 
     Every tool exposes its buttons, dropdowns, toggles and colour pickers as
     named controls. This shows their ids and types, which is what `tool_action`
     and `set_tool_option` operate on.
-
-    tool: e.g. 'SelectTool', 'PrefabTool', 'FloorShapeTool', 'MaterialBrush',
-      'MapSettings', 'Environment', 'LightTool', 'TraceImage'.
     """
     if not tool:
         raise ValidationError("tool is required")
@@ -5329,7 +7136,20 @@ def list_tool_controls(tool: str) -> dict:
 
 
 @tool()
-def tool_action(tool: str, control: str) -> dict:
+def tool_action(
+    tool: Annotated[
+        str, Field(description="Dungeondraft tool name, e.g. 'SelectTool'; see list_tool_controls.")
+    ],
+    control: Annotated[
+        str,
+        Field(
+            description=(
+                "Id of the button control to press (e.g. 'Copy', 'Mirror', 'Delete'"
+                " on SelectTool), from list_tool_controls."
+            )
+        ),
+    ],
+) -> dict:
     """Press a button control on a Dungeondraft tool.
 
     This is the escape hatch for capabilities with no dedicated tool. Notably
@@ -5354,14 +7174,48 @@ def tool_action(tool: str, control: str) -> dict:
 
 @tool()
 def set_tool_option(
-    tool: str,
-    control: str,
-    item: str = "",
-    color: str = "",
-    pressed: bool | None = None,
-    value: float | None = None,
-    item_index: int | None = None,
-    item_metadata: str = "",
+    tool: Annotated[
+        str,
+        Field(
+            description=("Dungeondraft tool name, e.g. 'FloorShapeTool'; see list_tool_controls.")
+        ),
+    ],
+    control: Annotated[
+        str, Field(description="Id of the control to set, from list_tool_controls.")
+    ],
+    item: Annotated[
+        str,
+        Field(
+            description=(
+                "Visible text of an entry in an OptionButton or ItemList. Pass "
+                "exactly one of item, item_index, item_metadata, color, pressed or "
+                "value."
+            )
+        ),
+    ] = "",
+    color: Annotated[str, Field(description="'#rrggbb' for a colour picker control.")] = "",
+    pressed: Annotated[
+        bool | None,
+        Field(description="true or false for a toggle control, e.g. 'Bevel' or 'Shadow'."),
+    ] = None,
+    value: Annotated[float | None, Field(description="A number for a slider control.")] = None,
+    item_index: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Position of an entry, for menus with blank labels such as texture selectors."
+            )
+        ),
+    ] = None,
+    item_metadata: Annotated[
+        str,
+        Field(
+            description=(
+                "Substring of an entry's metadata; a texture entry holds its asset "
+                "path there, so this picks a texture by path."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Set a value on a Dungeondraft tool's control.
 
@@ -5412,7 +7266,36 @@ def set_tool_option(
 
 
 @tool()
-def save_map(filename: str = "", overwrite: bool = False, wait: bool = True) -> dict:
+def save_map(
+    filename: Annotated[
+        str,
+        Field(
+            description=(
+                "Bare name (.dungeondraft_map is added) written into the save "
+                "directory; omit to save over the open map. A never-saved map needs"
+                " one."
+            )
+        ),
+    ] = "",
+    overwrite: Annotated[
+        bool,
+        Field(
+            description=(
+                "Replace an existing file that is not the open map (default false);"
+                " only when the user asked to."
+            )
+        ),
+    ] = False,
+    wait: Annotated[
+        bool,
+        Field(
+            description=(
+                "Wait until Dungeondraft reports it finished writing this path "
+                "(default true); false returns once the save starts."
+            )
+        ),
+    ] = True,
+) -> dict:
     """Save the map. Use this often — it is how work survives a crash.
 
     filename: a bare name (".dungeondraft_map" is added if missing), written
@@ -5506,7 +7389,17 @@ def get_save_directory() -> dict:
 
 
 @tool()
-def set_save_directory(path: str) -> dict:
+def set_save_directory(
+    path: Annotated[
+        str,
+        Field(
+            description=(
+                "Absolute path of an existing directory for save_map to write into;"
+                " '' clears the setting."
+            )
+        ),
+    ],
+) -> dict:
     """Set the directory save_map writes into. Pass "" to clear it.
 
     Persisted per install, so it survives restarts — a directory inside a
@@ -5549,7 +7442,27 @@ def _send_open(path: str, discard_unsaved: bool = False) -> dict:
 
 
 @tool()
-def open_map(path: str, wait: bool = True, discard_unsaved: bool = False) -> dict:
+def open_map(
+    path: Annotated[str, Field(description="Absolute path to a .dungeondraft_map file.")],
+    wait: Annotated[
+        bool,
+        Field(
+            description=(
+                "Wait until Dungeondraft reports that map open (default true); "
+                "false returns once the command is accepted."
+            )
+        ),
+    ] = True,
+    discard_unsaved: Annotated[
+        bool,
+        Field(
+            description=(
+                "Open even though edits made through the bridge are unsaved, losing"
+                " them (default false); only with the user's agreement."
+            )
+        ),
+    ] = False,
+) -> dict:
     """Open a .dungeondraft_map file, replacing whatever is currently open.
 
     Refused while the open map has edits made through the bridge since its
@@ -5565,9 +7478,6 @@ def open_map(path: str, wait: bool = True, discard_unsaved: bool = False) -> dic
     `opened: false` means that had not happened in time. The load may still be
     running: read `note` and poll get_status rather than opening again.
 
-    wait=False returns as soon as the command is accepted.
-
-    path: absolute path to a .dungeondraft_map file.
     """
     if not path:
         raise ValidationError("path is required")
@@ -5709,11 +7619,30 @@ def clear_caves() -> dict:
 
 
 @tool()
-def move_element(id: int, x: float, y: float, snap: str = "") -> dict:
-    """Move any element to a new woxel position by id.
+def move_element(
+    id: Annotated[
+        int, Field(description="Id of the element to move, from a create call or list_elements.")
+    ],
+    x: Annotated[float, Field(description="Destination X in woxels (256 per tile).")],
+    y: Annotated[float, Field(description="Destination Y in woxels (256 per tile, y grows down).")],
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none', 'grid' or 'auto', applied to the destination. Omit to use "
+                "the user's Placements setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
+) -> dict:
+    """Move any element (object, wall, light, path, portal, roof, text) by id.
 
-    snap: 'none', 'grid' or 'auto'; see get_snap_settings. Detail placed by
-    scatter_objects stays loose unless you pass snap.
+    x, y are the destination, in woxels. Undoable: one undo() restores the old
+    position while it is the latest operation. To move several elements
+    together, or rotate them, use move_elements (one call, one undo step). A
+    wall is moved by rewriting its points, and a door mounted on a wall cannot
+    be moved on its own. Detail placed by scatter_objects stays loose unless you
+    pass snap. Returns the element's new position.
     """
     require_finite(x, "x")
     require_finite(y, "y")
@@ -5727,13 +7656,43 @@ MOVE_ELEMENTS_LIMIT = 1000
 
 @tool()
 def move_elements(
-    ids: Annotated[list[int], Field(max_length=MOVE_ELEMENTS_LIMIT)],
-    dx: float,
-    dy: float,
-    rotation: float = 0.0,
-    pivot_x: float | None = None,
-    pivot_y: float | None = None,
-    snap: str = "",
+    ids: Annotated[
+        list[int],
+        Field(
+            max_length=MOVE_ELEMENTS_LIMIT,
+            description=(
+                f"Element ids to move, up to {MOVE_ELEMENTS_LIMIT}; duplicates move once."
+            ),
+        ),
+    ],
+    dx: Annotated[float, Field(description="Offset along x in woxels (256 per tile).")],
+    dy: Annotated[
+        float, Field(description="Offset along y in woxels (256 per tile, y grows down).")
+    ],
+    rotation: Annotated[
+        float,
+        Field(
+            description=(
+                "Degrees to rotate the group about its bounding-box centre, or "
+                "about pivot_x/pivot_y (default 0)."
+            )
+        ),
+    ] = 0.0,
+    pivot_x: Annotated[
+        float | None, Field(description="X woxel of the rotation pivot; pass with pivot_y.")
+    ] = None,
+    pivot_y: Annotated[
+        float | None, Field(description="Y woxel of the rotation pivot; pass with pivot_x.")
+    ] = None,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none', 'grid' or 'auto': rounds dx, dy to whole grid steps. Omit "
+                "to use the user's Placements setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
 ) -> dict:
     """Move many elements by the same offset, in one call and ONE undo step.
 
@@ -5741,18 +7700,14 @@ def move_elements(
     from place_prefab), a scattered cluster, a furnished corner. Moving them one
     at a time costs a call and an undo slot each.
 
-    ids: element ids, up to 1000.
-    dx, dy: offset in woxels (256 = one tile).
-
-    rotation: optional degrees around the group geometry's bounding-box centre,
-      or around pivot_x/pivot_y when both are supplied; translation follows.
+    Rotation turns the group about its geometry's bounding-box centre, or about
+    pivot_x/pivot_y when both are supplied; translation follows.
     Walls keep their saved geometry and carry mounted doors/windows with them.
     Duplicate ids move once. Text anchors move while labels stay upright.
     Cave-generated walls and mounted portals without their wall are reported
     in `unsupported`, with reasons. Returns `moved`, `missing`, `unsupported`,
     the applied offset/rotation and pivot. Inspect these before repeating a prefab.
-    snap: rounds dx, dy to the nearest whole grid steps; see get_snap_settings.
-      A group of only scatter_objects detail stays loose unless you pass snap.
+    A group of only scatter_objects detail stays loose unless you pass snap.
     """
     if not ids:
         raise ValidationError("ids must not be empty")
@@ -5781,17 +7736,55 @@ def move_elements(
 
 @tool()
 def modify_object(
-    id: int,
-    scale: float | None = None,
-    rotation: float | None = None,
-    color: str = "",
-    modulate: str = "",
-    shadow: bool | None = None,
-    layer: int | None = None,
-    block_light: bool | None = None,
-    energy: float | None = None,
-    range: float | None = None,
-    shadows: bool | None = None,
+    id: Annotated[int, Field(description="Id of the object, light or text to change.")],
+    scale: Annotated[
+        float | None, Field(description="New size multiplier, greater than 0.")
+    ] = None,
+    rotation: Annotated[float | None, Field(description="New rotation in degrees.")] = None,
+    color: Annotated[
+        str,
+        Field(
+            description=(
+                "'#rrggbb' for a light or a text. Refused for an object: its colour is "
+                "baked at placement."
+            )
+        ),
+    ] = "",
+    modulate: Annotated[
+        str,
+        Field(
+            description=(
+                "Refused for any nonempty value, because the tint does not survive saving."
+            )
+        ),
+    ] = "",
+    shadow: Annotated[
+        bool | None, Field(description="Whether the object draws its shadow.")
+    ] = None,
+    layer: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Layer VALUE, a multiple of 100 from -500 to 900 (also 1100 with "
+                "the Unofficial Patch), not a menu index. Higher draws above."
+            )
+        ),
+    ] = None,
+    block_light: Annotated[
+        bool | None, Field(description="Whether the object stops light passing through it.")
+    ] = None,
+    energy: Annotated[float | None, Field(description="Lights only: new brightness.")] = None,
+    range: Annotated[
+        float | None, Field(description="Lights only: new reach, in the units add_light uses.")
+    ] = None,
+    shadows: Annotated[
+        bool | None, Field(description="Lights only: whether the light casts shadows.")
+    ] = None,
+    text: Annotated[str | None, Field(description="Texts only: new wording, not empty.")] = None,
+    size: Annotated[
+        int | None, Field(ge=1, le=512, description="Texts only: font size in points, 1 to 512.")
+    ] = None,
+    font: Annotated[str | None, Field(description="Texts only: a Dungeondraft font name.")] = None,
 ) -> dict:
     """Modify an existing object's scale, rotation (degrees), color, shadow
     and/or light-blocking by id.
@@ -5802,18 +7795,18 @@ def modify_object(
       it on anything solid enough to stand behind: crates, bookcases, screens,
       a wagon. get_element reports it back.
 
-    modulate: nonempty values are refused because the tint does not survive
-      saving and reopening.
     color is REFUSED: colour is baked at placement and cannot be changed
     afterwards, here or in Dungeondraft's own UI. Set it in place_object.
 
-    layer: move an existing object to a layer VALUE (multiple of 100, -500..900,
-      or 1100 with the Unofficial Patch).
-    Unlike colour this IS changeable after placement, and it is how a map built
-    before layers were assigned correctly gets repaired.
+    `modulate` is refused too: the tint does not survive saving and reopening.
+    Unlike colour, `layer` IS changeable after placement, and it is how a map
+    built before layers were assigned correctly gets repaired.
 
     A LIGHT takes color, energy, range and shadows (as add_light), and they do
     change after placement; nothing else applies to it.
+
+    A TEXT takes text, size, color and font (as add_text); move it with
+    move_element. One undo step restores all four.
     """
     if scale is not None:
         require_positive(scale, "scale")
@@ -5848,6 +7841,18 @@ def modify_object(
         params["range"] = range / EDITOR_RANGE_PER_SCALE
     if shadows is not None:
         params["shadows"] = shadows
+    if text is not None:
+        if not text.strip():
+            raise ValidationError("text must not be empty: an empty label is invisible")
+        params["text"] = text
+    if size is not None:
+        if isinstance(size, bool) or not 1 <= size <= 512:
+            raise ValidationError("size must be a font size from 1 to 512")
+        params["size"] = size
+    if font is not None:
+        if not font:
+            raise ValidationError("font must be a font name")
+        params["font"] = font
     return _light_in_editor_units(bridge.request("modify_object", **params))
 
 
@@ -5862,26 +7867,59 @@ def _require_element_ids(ids: list[int]) -> None:
 
 @tool()
 def set_soft_shadow(
-    ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)],
-    enabled: bool = True,
-    opacity: Annotated[float | None, Field(ge=0, le=2)] = None,
-    offset: Annotated[list[float] | None, Field(min_length=2, max_length=2)] = None,
-    color: str | None = None,
-    settings: dict[str, Any] | None = None,
+    ids: Annotated[
+        list[int],
+        Field(
+            max_length=BATCH_LIMIT,
+            description=f"Ids of the objects, walls or paths to change, up to {BATCH_LIMIT}.",
+        ),
+    ],
+    enabled: Annotated[
+        bool,
+        Field(
+            description=(
+                "false removes the shadow; true (default) adds or keeps it, "
+                "starting from the mod's defaults for that kind."
+            )
+        ),
+    ] = True,
+    opacity: Annotated[
+        float | None,
+        Field(
+            ge=0,
+            le=2,
+            description=(
+                "Shadow opacity, 0 to 2 (above 1 darkens the blurred edge); omit to keep it."
+            ),
+        ),
+    ] = None,
+    offset: Annotated[
+        list[float] | None,
+        Field(
+            min_length=2,
+            max_length=2,
+            description="[x, y] woxels the shadow falls by; a modest 20 to 60 reads well.",
+        ),
+    ] = None,
+    color: Annotated[str | None, Field(description="'#rrggbb' shadow colour.")] = None,
+    settings: Annotated[
+        dict[str, Any] | None,
+        Field(
+            description=(
+                "Other keys of that element's shadow, such as blur for objects or "
+                "softness and spread for walls and paths; unknown keys are refused."
+            )
+        ),
+    ] = None,
 ) -> dict:
     """Add, change or remove Moulk's Soft Shadows on objects, walls and paths.
 
     Needs the Soft Shadows mod (ping reports soft_shadows); refused without
     it. One undo step for all ids; all are checked before any changes.
-    enabled: false removes the shadow. An element without one starts from
-    the mod's current defaults for its kind; one with a shadow keeps its other
-    settings.
-    opacity: 0-2 (above 1 darkens the blurred edge). offset: [x, y] in woxels,
-    where the shadow falls. color: '#rrggbb'.
-    settings: any other key of that element's shadow, such as blur for
-    objects, or softness and spread for walls and paths. get_element(id)
-    lists an element's soft_shadow keys once it has one; an unknown key is
-    refused. Prefer a modest offset (20-60) and opacity (0.4-0.8).
+    An element without a shadow starts from the mod's current defaults for its
+    kind; one with a shadow keeps its other settings. get_element(id) lists an
+    element's soft_shadow keys once it has one, for `settings`. Prefer a modest
+    offset (20-60) and opacity (0.4-0.8).
     """
     _require_element_ids(ids)
     if color is not None:
@@ -5906,18 +7944,65 @@ def set_soft_shadow(
 
 @tool()
 def set_animated_door(
-    ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)],
-    enabled: bool | None = None,
-    hinge: str | None = None,
-    swing: str | None = None,
-    axis: str | None = None,
-    door_type: str | None = None,
-    animation: str | None = None,
-    state: str | None = None,
-    double_door: bool | None = None,
-    extension: Annotated[int | None, Field(ge=0, le=180)] = None,
-    hinge_offset_a: Annotated[float | None, Field(ge=0)] = None,
-    hinge_offset_b: Annotated[float | None, Field(ge=0)] = None,
+    ids: Annotated[
+        list[int],
+        Field(
+            max_length=BATCH_LIMIT,
+            description=(
+                "Ids of objects or free-standing portals on the current level, up "
+                f"to {BATCH_LIMIT}; a wall-mounted door cannot be one."
+            ),
+        ),
+    ],
+    enabled: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "true declares a door, using the mod's defaults for anything not "
+                "given; false removes it and takes no other setting."
+            )
+        ),
+    ] = None,
+    hinge: Annotated[
+        str | None,
+        Field(
+            description=(
+                "'a' or 'b': the end it turns on ('a' is the left or top edge of "
+                "the unrotated image)."
+            )
+        ),
+    ] = None,
+    swing: Annotated[str | None, Field(description="'left' or 'right'.")] = None,
+    axis: Annotated[
+        str | None, Field(description="'width' or 'height': the image axis along the door.")
+    ] = None,
+    door_type: Annotated[str | None, Field(description="'door', 'secret' or 'window'.")] = None,
+    animation: Annotated[
+        str | None, Field(description="One of swing, slide, swivel, ascend or descend.")
+    ] = None,
+    state: Annotated[
+        str | None,
+        Field(
+            description=(
+                "Exported start state: 'closed', 'open' or 'locked'; the art does not move."
+            )
+        ),
+    ] = None,
+    double_door: Annotated[
+        bool | None, Field(description="Whether the door has two leaves.")
+    ] = None,
+    extension: Annotated[
+        int | None,
+        Field(
+            ge=0, le=180, description="Opening extent in degrees, 0 to 180; 90 is normal strength."
+        ),
+    ] = None,
+    hinge_offset_a: Annotated[
+        float | None, Field(ge=0, description="Woxels to crop inward from end a, 0 or more.")
+    ] = None,
+    hinge_offset_b: Annotated[
+        float | None, Field(ge=0, description="Woxels to crop inward from end b, 0 or more.")
+    ] = None,
 ) -> dict:
     """Mark objects or free-standing portals as CePeU's Animated Doors, or change them.
 
@@ -5928,16 +8013,7 @@ def set_animated_door(
     A wall-mounted door cannot: an opening door would show the wall under it.
     Leave a gap in the wall and place the door in it with
     add_portal(mount='free', rotation=...) or place_object.
-    enabled: true declares a door, using the mod's defaults for anything not
-    given; false removes it and takes no other setting. Other settings change
-    declared doors only.
-    hinge: 'a' or 'b', the end it turns on (a: left or top edge of the
-    unrotated image). swing: 'left' or 'right'. axis: 'width' or 'height', the
-    image axis along the door. door_type: 'door', 'secret' or 'window'.
-    animation: swing, slide, swivel, ascend or descend. state: 'closed',
-    'open' or 'locked' (exported start state; the art does not move).
-    double_door: two leaves. extension: 0-180, 90 is normal strength.
-    hinge_offset_a/_b: crop inward from each end, in woxels.
+    Other settings change declared doors only.
     One undo step for all ids; all are checked before any changes.
     get_element(id) reports animated_door. duplicate_object copies it.
     """
@@ -5976,10 +8052,34 @@ def set_animated_door(
 
 
 @tool()
-def duplicate_object(id: int, dx: float = 64.0, dy: float = 0.0, snap: str = "") -> dict:
+def duplicate_object(
+    id: Annotated[int, Field(description="Id of the object to copy; objects only.")],
+    dx: Annotated[
+        float, Field(description="Offset of the copy along x, in woxels (default 64).")
+    ] = 64.0,
+    dy: Annotated[
+        float, Field(description="Offset of the copy along y, in woxels (default 0; y grows down).")
+    ] = 0.0,
+    snap: Annotated[
+        str,
+        Field(
+            description=(
+                "'none', 'grid' or 'auto': rounds dx, dy to whole grid steps. Omit "
+                "to use the user's Placements setting. See get_snap_settings."
+            )
+        ),
+    ] = "",
+) -> dict:
     """Duplicate an object by id, offset by (dx, dy) woxels. Returns the new element id.
 
-    snap: rounds dx, dy to the nearest whole grid steps; see get_snap_settings.
+    Copies objects only (not walls, paths, lights or portals; those are refused
+    with no change), carrying over scale, rotation, shadow, and the Unofficial
+    Patch, Soft Shadows and Animated Doors settings. The copy lands on the same
+    layer as the original. Colour is baked at placement and cannot be copied: a
+    duplicate of a colourable object comes out untinted, so place_object again
+    with `color` instead. One undo() removes the copy while it is the latest
+    operation. For many copies at chosen spots use place_objects; for random
+    spread use scatter_objects.
     """
     require_finite(dx, "dx")
     require_finite(dy, "dy")
@@ -5989,7 +8089,11 @@ def duplicate_object(id: int, dx: float = 64.0, dy: float = 0.0, snap: str = "")
 
 
 @tool()
-def delete_element(id: int) -> dict:
+def delete_element(
+    id: Annotated[
+        int, Field(description="Id of the element to delete, from a create call or list_elements.")
+    ],
+) -> dict:
     """Delete any element from the map by id. Reversible with undo().
 
     The element is detached rather than destroyed, so undo() puts it back
@@ -6010,7 +8114,18 @@ def delete_element(id: int) -> dict:
 
 
 @tool()
-def delete_elements(ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)]) -> dict:
+def delete_elements(
+    ids: Annotated[
+        list[int],
+        Field(
+            max_length=BATCH_LIMIT,
+            description=(
+                f"Ids of the elements to delete, up to {BATCH_LIMIT}; if one is "
+                "unknown, nothing is deleted."
+            ),
+        ),
+    ],
+) -> dict:
     """Delete many elements in ONE call and ONE undo step. Reversible with undo().
 
     Deleting one at a time costs a call and an undo slot each, and a large group
@@ -6021,7 +8136,7 @@ def delete_elements(ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)]) ->
     step, so undo() takes the whole thing back while it is the latest
     operation. Use this for elements from different calls, or older work.
 
-    Up to 100 ids. Every id is resolved before anything is deleted: if one is
+    Every id is resolved before anything is deleted: if one is
     unknown the batch changes nothing and names it, rather than leaving you to
     work out how far it got.
     """
@@ -6035,13 +8150,86 @@ def delete_elements(ids: Annotated[list[int], Field(max_length=BATCH_LIMIT)]) ->
 
 
 @tool()
-def add_level(label: str = "Level") -> dict:
-    """Add a new level (floor) to the map. Returns its id and label."""
+def add_level(
+    label: Annotated[str, Field(description="Name for the new level (default 'Level').")] = "Level",
+) -> dict:
+    """Add a new level (floor) to the map. Returns its id and label.
+
+    The new level starts empty and is NOT selected: call set_level(id) before
+    drawing on it, or everything still lands on the current level. Levels are
+    ordered by index but addressed by id (list_levels shows both). It is not
+    undoable (the reply says undoable: false); delete_level removes it again,
+    which is not undoable either. Returns `id`, `label`, `level_count` and
+    `current_level_id`.
+    """
     return bridge.request("add_level", label=label)
 
 
+def _level_label(label: str) -> str:
+    label = label.strip()
+    if not 1 <= len(label) <= 64:
+        raise ValidationError("label: a level name of 1 to 64 characters")
+    return label
+
+
 @tool()
-def set_grid(visible: bool) -> dict:
+def rename_level(
+    id: Annotated[int, Field(description="The level's id (from list_levels, not its index).")],
+    label: Annotated[str, Field(description="The new name, 1 to 64 characters.")],
+) -> dict:
+    """Rename a level (floor). Returns id, label and the old name as `was`.
+
+    The editor's level menu shows the new name at once and it is saved with
+    the map. Not undoable (the reply says undoable: false); rename it back.
+    """
+    return bridge.request("rename_level", id=id, label=_level_label(label))
+
+
+@tool()
+def clone_level(
+    id: Annotated[int, Field(description="The level to copy (an id from list_levels).")],
+    label: Annotated[str, Field(description="Name for the copy, 1 to 64 characters.")],
+) -> dict:
+    """Copy a level with everything on it into a new level. Returns the copy's id.
+
+    Use it for floors that repeat (a tower's storeys, a ship's decks), then
+    change what differs. The copy goes FIRST in the level order and is NOT
+    selected: call set_level(id) before drawing on it, and reorder_levels to
+    move it. Not undoable (undoable: false); delete_level removes it, which
+    clears undo history. Returns `id`, `label`, `source_id`, `level_count`,
+    `position` and `current_level_id`.
+    """
+    return bridge.request("clone_level", id=id, label=_level_label(label))
+
+
+@tool()
+def reorder_levels(
+    ids: Annotated[
+        list[int],
+        Field(
+            description=(
+                "Every level id once, in the new order (list_levels gives the ids); "
+                "the first is the top of the level menu."
+            )
+        ),
+    ],
+) -> dict:
+    """Put the map's levels in a new order. Returns the ids in their new order.
+
+    The current level stays selected and keeps its id; only positions move.
+    Ids are renumbered by position when the map is next opened, so read
+    list_levels again after a reopen. Not undoable (undoable: false); call it
+    again with the old order.
+    """
+    if len(set(ids)) != len(ids):
+        raise ValidationError("ids: list each level once")
+    return bridge.request("reorder_levels", ids=list(ids))
+
+
+@tool()
+def set_grid(
+    visible: Annotated[bool, Field(description="true shows the editor grid, false hides it.")],
+) -> dict:
     """Show or hide the grid in the editor view. Returns {grid_visible, grid_toggle}.
 
     It works the View menu's own grid checkbox, so the menu and the screen
@@ -6059,8 +8247,30 @@ def set_grid(visible: bool) -> dict:
 
 @tool()
 def set_map_size(
-    width: Annotated[int, Field(ge=PATCH_MAP_TILES_MIN, le=PATCH_MAP_TILES_MAX)],
-    height: Annotated[int, Field(ge=PATCH_MAP_TILES_MIN, le=PATCH_MAP_TILES_MAX)],
+    width: Annotated[
+        int,
+        Field(
+            ge=PATCH_MAP_TILES_MIN,
+            le=PATCH_MAP_TILES_MAX,
+            description=(
+                "New width in tiles (256 woxels each): 8 to 128, or "
+                f"{PATCH_MAP_TILES_MIN} to {PATCH_MAP_TILES_MAX} with the Unofficial"
+                " Patch loaded."
+            ),
+        ),
+    ],
+    height: Annotated[
+        int,
+        Field(
+            ge=PATCH_MAP_TILES_MIN,
+            le=PATCH_MAP_TILES_MAX,
+            description=(
+                "New height in tiles (256 woxels each): 8 to 128, or "
+                f"{PATCH_MAP_TILES_MIN} to {PATCH_MAP_TILES_MAX} with the Unofficial"
+                " Patch loaded."
+            ),
+        ),
+    ],
 ) -> dict:
     """Resize the current map, in TILES (a tile is 256 woxels).
 
@@ -6098,8 +8308,26 @@ _UNFINISHED_CROPS: dict[str, dict] = {}
 
 @tool()
 def crop_map(
-    rect: Annotated[list[int], Field(min_length=4, max_length=4)],
-    confirm: bool = False,
+    rect: Annotated[
+        list[int],
+        Field(
+            min_length=4,
+            max_length=4,
+            description=(
+                "[x, y, w, h] window in whole TILES (not woxels); the tile at (x, "
+                "y) becomes the new top-left."
+            ),
+        ),
+    ],
+    confirm: Annotated[
+        bool,
+        Field(
+            description=(
+                "false (default) only previews; true saves a backup copy and crops,"
+                " which cannot be undone."
+            )
+        ),
+    ] = False,
 ) -> dict:
     """Crop the map to a window of TILES, rect=[x, y, w, h], from any side.
 
@@ -6306,7 +8534,9 @@ def _settled_map_tiles(seconds: float) -> list[int] | None:
 
 
 @tool()
-def delete_level(id: int) -> dict:
+def delete_level(
+    id: Annotated[int, Field(description="Level id from list_levels (not its index).")],
+) -> dict:
     """Delete a level (floor) by its id (see list_levels). Not undoable.
 
     Refused when it would remove the map's only level.
@@ -6315,7 +8545,9 @@ def delete_level(id: int) -> dict:
 
 
 @tool()
-def set_level(id: int) -> dict:
+def set_level(
+    id: Annotated[int, Field(description="Level id from list_levels; use `id`, not `index`.")],
+) -> dict:
     """Switch the active level (floor) by its **id** (see list_levels).
 
     Use the `id` field, not `index`: they are different numbers. Adding a level
@@ -6402,7 +8634,15 @@ _WIDEST_ASK = 3.0
 
 @tool()
 def screenshot(
-    max_px: int | None = None,
+    max_px: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Shrink the returned image's long edge to this many pixels (at "
+                "least 64); the saved file keeps full resolution."
+            )
+        ),
+    ] = None,
     rect: Annotated[
         list[float] | None,
         Field(
@@ -6521,11 +8761,7 @@ def _wait_for_operation(operation_id: str, timeout: float) -> dict:
 
 
 def _export_image(status: dict, max_px: int | None = None) -> list[Image | str]:
-    if status.get("state") != "completed":
-        raise ValidationError(
-            f"export {status.get('operation_id')} {status.get('state')}: "
-            f"{status.get('error') or 'no reason reported'}"
-        )
+    _require_completed(status)
     ext = str(status.get("format") or "png")
     # The bridge settles an export when its file appears, and Dungeondraft writes
     # it within one blocking frame; decoding still proves the bytes are whole.
@@ -6546,26 +8782,57 @@ def _require_wait(timeout: float) -> None:
 
 @tool()
 def export_map(
-    ppi: int = 40,
-    format: str = "png",
-    timeout: float = EXPORT_WAIT_DEFAULT,
-    max_px: int | None = None,
-    quality: Annotated[int, Field(ge=1, le=100)] = 90,
-    grid: bool | None = None,
+    ppi: Annotated[
+        int,
+        Field(
+            description=(
+                "Pixels per grid square (default 40); exports over 16384 px on "
+                "either side are refused."
+            )
+        ),
+    ] = 40,
+    format: Annotated[str, Field(description="'png' (default), 'jpg' or 'webp'.")] = "png",
+    timeout: Annotated[
+        float,
+        Field(
+            description=(
+                "Seconds to wait for the render, up to 600 (default 120); on expiry"
+                " collect it with get_export."
+            )
+        ),
+    ] = EXPORT_WAIT_DEFAULT,
+    max_px: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Shrink the returned image's long edge to this many pixels (at "
+                "least 64); the file on disk keeps the full ppi."
+            )
+        ),
+    ] = None,
+    quality: Annotated[
+        int,
+        Field(
+            ge=1, le=100, description="Compression quality 1 to 100 for jpg and webp (default 90)."
+        ),
+    ] = 90,
+    grid: Annotated[
+        bool | None,
+        Field(
+            description=(
+                "false for a gridless image, true to force the grid on; omit to match the editor."
+            )
+        ),
+    ] = None,
 ) -> list[Image | str]:
     """Render the entire current map to a clean image (no UI) and return it.
 
-    ppi controls resolution (pixels per grid cell): higher = sharper but larger/slower.
-    Dungeondraft abandons any export wider or taller than 16384 px without a
-    word, so one that large is refused up front with the highest ppi this map
-    allows.
+    Higher `ppi` is sharper but larger and slower. Dungeondraft abandons any
+    export wider or taller than 16384 px without a word, so one that large is
+    refused up front with the highest ppi this map allows.
 
-    format: 'png' (default), 'jpg' or 'webp'. quality (1-100, default 90)
-      applies to jpg and webp.
-
-    grid: False for a gridless image, the usual deliverable for sharing and
-      for VTTs that draw their own grid; True to force it on. Omitted, the
-      export matches the editor. The editor's grid is put back afterwards.
+    `grid=False` gives a gridless image, the usual deliverable for sharing and
+    for VTTs that draw their own grid. The editor's grid is put back afterwards.
 
     The render is a tracked operation: this waits up to `timeout` seconds
     (max 600). If that runs out, the error names the operation; collect the
@@ -6573,10 +8840,9 @@ def export_map(
     edits, camera moves and screenshots are refused — the exporter renders by
     moving the camera, and any of those would corrupt the image.
 
-    max_px: shrink the long edge of the image RETURNED to you. The file written
-      to disk keeps the resolution `ppi` asked for, so this costs the delivery
-      nothing — it only makes the copy you look at smaller. `ppi` is the knob
-      that makes the render itself faster.
+    `max_px` shrinks only the copy returned to you; the file on disk keeps the
+    resolution `ppi` asked for. `ppi` is the knob that makes the render itself
+    faster.
 
     For a Universal VTT file (.dd2vtt) with walls, doors and lights, use
     export_dd2vtt.
@@ -6601,15 +8867,28 @@ def export_map(
 
 @tool()
 def get_export(
-    operation_id: str, timeout: float = EXPORT_WAIT_DEFAULT, max_px: int | None = None
+    operation_id: Annotated[str, Field(description="Operation id returned by export_map.")],
+    timeout: Annotated[
+        float, Field(description="Seconds to wait for the render, up to 600 (default 120).")
+    ] = EXPORT_WAIT_DEFAULT,
+    max_px: Annotated[
+        int | None,
+        Field(
+            description=(
+                "Shrink the returned image's long edge to this many pixels (at "
+                "least 64); the file keeps full resolution."
+            )
+        ),
+    ] = None,
 ) -> list[Image | str]:
     """Wait for an export that export_map started, and return its image.
 
-    Use it when export_map ran out of time: the render carries on in
-    Dungeondraft, and exporting again would only be refused until it finishes.
-    Raises if the export failed, with the reason.
-
-    max_px: as in export_map — shrinks only the copy returned to you.
+    Read-only: it changes nothing on the map and starts no render. Use it when
+    export_map ran out of time: the render carries on in Dungeondraft, and
+    exporting again would only be refused until it finishes. Returns the image
+    (shrunk to `max_px` if given) with the path of the full-resolution file
+    on disk, or raises if the export failed, with the reason. For progress
+    without waiting, use get_operation.
     """
     _require_wait(timeout)
     _require_max_px(max_px)
@@ -6617,7 +8896,16 @@ def get_export(
 
 
 @tool()
-def get_operation(operation_id: str = "") -> dict:
+def get_operation(
+    operation_id: Annotated[
+        str,
+        Field(
+            description=(
+                "Export operation id; omit to get the current export and the recent settled ones."
+            )
+        ),
+    ] = "",
+) -> dict:
     """Status of an export: `state` is rendering, completed or failed.
 
     Also reports `chunks_rendered`, `elapsed_ms`, the output `path`, the
@@ -6650,14 +8938,31 @@ def get_camera() -> dict:
 
 @tool()
 def set_camera(
-    x: float | None = None,
-    y: float | None = None,
-    zoom: float | None = None,
+    x: Annotated[
+        float | None,
+        Field(
+            description=("World X in woxels to centre the view on; omit to keep the current one.")
+        ),
+    ] = None,
+    y: Annotated[
+        float | None,
+        Field(
+            description=("World Y in woxels to centre the view on; omit to keep the current one.")
+        ),
+    ] = None,
+    zoom: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Camera2D factor, LARGER = zoomed OUT; snaps to the nearest "
+                "Dungeondraft zoom level (4 / percent: 4 = 100%)."
+            )
+        ),
+    ] = None,
 ) -> dict:
     """Pan and/or zoom the editor camera. Returns the resulting camera state.
 
-    x, y: world (woxel) center to move the view to (omit to keep current).
-    zoom: Camera2D factor (LARGER = zoomed OUT). It lands on the nearest of
+    Zoom is a Camera2D factor (LARGER = zoomed OUT). It lands on the nearest of
     Dungeondraft's own zoom levels, 4 / percent: 0.5 = 800%, 4 = 100%, 40 = 10%.
     zoom_label in the reply is the zoom the editor's zoom menu then shows.
     Follow with screenshot() to see the framed view.
@@ -6677,11 +8982,23 @@ def set_camera(
 
 
 @tool()
-def focus_element(id: int, zoom: float | None = None) -> dict:
+def focus_element(
+    id: Annotated[
+        int, Field(description="Id of the element to centre on (any kind, including text).")
+    ],
+    zoom: Annotated[
+        float | None,
+        Field(
+            description=(
+                "Camera2D factor, LARGER = zoomed OUT; snaps to the nearest "
+                "Dungeondraft zoom level."
+            )
+        ),
+    ] = None,
+) -> dict:
     """Center the camera on an element by id (works for any kind, including text).
 
-    zoom: optional Camera2D factor to apply (LARGER = zoomed OUT), landing on
-    the nearest Dungeondraft zoom level as in set_camera. Follow with
+    Zoom lands on the nearest Dungeondraft zoom level, as in set_camera. Follow with
     screenshot() to verify a specific element (e.g. a door cut into a wall).
     """
     params: dict = {"id": id}
@@ -6692,14 +9009,20 @@ def focus_element(id: int, zoom: float | None = None) -> dict:
 
 
 @tool()
-def fit_elements(ids: list[int] | None = None, pad: float = 0.15) -> dict:
+def fit_elements(
+    ids: Annotated[
+        list[int] | None, Field(description="Element ids to frame; omit to frame the entire map.")
+    ] = None,
+    pad: Annotated[
+        float,
+        Field(description=("Extra margin as a fraction of the framed area (default 0.15 = 15%).")),
+    ] = 0.15,
+) -> dict:
     """Frame the whole map, or a group of elements, then screenshot() to see it.
 
-    ids: omit to frame the entire map — this is the normal way to look at your
-      work. Pass ids to frame just those elements instead; ids without a
-      position are skipped and listed in the 'missing' field.
-    pad: extra margin as a fraction (0.15 = 15%). The zoom is the closest
-      Dungeondraft zoom level that still fits, at most 800%.
+    With no ids this frames the entire map, the normal way to look at your
+    work; ids without a position are skipped and listed in `missing`. The zoom
+    is the closest Dungeondraft zoom level that still fits, at most 800%.
 
     Prefer this over set_camera: it computes the zoom for you, and set_camera's
     zoom is woxels-per-pixel, which runs backwards from the intuition that a
@@ -6714,14 +9037,42 @@ def fit_elements(ids: list[int] | None = None, pad: float = 0.15) -> dict:
 
 
 @tool()
-def select_elements(ids: list[int]) -> dict:
-    """Select the given element ids in Dungeondraft's UI (replaces the current selection)."""
+def select_elements(
+    ids: Annotated[
+        list[int],
+        Field(
+            description=(
+                "Ids of the elements to select in Dungeondraft's UI; ids that no "
+                "longer exist are reported under `missing`."
+            )
+        ),
+    ],
+) -> dict:
+    """Select the given element ids in Dungeondraft's UI (replaces the current selection).
+
+    Lets the user see them highlighted, and prepares SelectTool's batch actions
+    (tool_action 'Copy', 'Mirror', 'Merge Walls', 'Delete' and the like, which
+    act on the current selection). It changes no element, is not recorded in
+    undo history and does not discard redo. Returns `selected` (how many were
+    found) and `missing` (ids that no longer exist, which are skipped). To
+    move, change or delete elements by id, call move_elements, modify_object or
+    delete_elements directly: they need no selection. clear_selection empties
+    it again.
+    """
     return bridge.request("select_elements", ids=ids)
 
 
 @tool()
 def clear_selection() -> dict:
-    """Clear the current selection in Dungeondraft."""
+    """Clear the current selection in Dungeondraft.
+
+    Deselects whatever select_elements (or the user) selected; it deletes and
+    changes nothing on the map, is not recorded in undo history and does not
+    discard redo. Returns `cleared: true`, or `cleared: false` with a `reason`
+    when nothing has been selected through this bridge yet. Use it before
+    leaving the editor so the person who takes over does not find stale
+    selection handles; use select_elements to replace a selection instead.
+    """
     return bridge.request("clear_selection")
 
 
@@ -6731,7 +9082,11 @@ def clear_selection() -> dict:
 
 
 @tool()
-def checkpoint(label: str) -> dict:
+def checkpoint(
+    label: Annotated[
+        str, Field(description="Name for the mark; reusing a label moves the mark to now.")
+    ],
+) -> dict:
     """Mark the start of a request, so all of it can be undone in one call.
 
     Call it before a multi-step change (a room, a set piece, a pass of
@@ -6745,7 +9100,9 @@ def checkpoint(label: str) -> dict:
 
 
 @tool()
-def rollback_checkpoint(label: str) -> dict:
+def rollback_checkpoint(
+    label: Annotated[str, Field(description="Label of a checkpoint made earlier in this session.")],
+) -> dict:
     """Undo every edit this session made since checkpoint(label), in one call.
 
     Refuses and changes nothing when another session (a second chat, another
@@ -6810,7 +9167,16 @@ ROLLBACK_PASSES = 200
 
 @tool()
 def list_checkpoints() -> dict:
-    """Open checkpoints: label, whose, steps since, and whether rollback still reaches them."""
+    """List open checkpoints (read-only): label, whose, steps since, and whether rollback reaches.
+
+    Checkpoints are marks made with checkpoint(label); this changes nothing and
+    shows every session's marks, so another assistant's labels appear too. A
+    mark that rollback_checkpoint can no longer reach (history dropped a step
+    after it, or the 1000-step limit passed it) says so: the work is still on
+    the map but cannot be rolled back as one request. Call it before
+    rollback_checkpoint to see what is reachable, or to find a label you made
+    earlier.
+    """
     return bridge.request("list_checkpoints")
 
 
@@ -6847,7 +9213,18 @@ def redo() -> dict:
 
 
 @tool()
-def get_recent_nodes(since: int = 0, limit: int = 200) -> dict:
+def get_recent_nodes(
+    since: Annotated[
+        int,
+        Field(
+            description=(
+                "Return assignments after this sequence number; pass a previous "
+                "`next_since` (default 0 = everything held)."
+            )
+        ),
+    ] = 0,
+    limit: Annotated[int, Field(description="Most rows returned (default 200).")] = 200,
+) -> dict:
     """List the ids Dungeondraft has assigned to nodes it created, newest last.
 
     Use this to learn the ids of things you did NOT place one at a time —
@@ -6858,15 +9235,22 @@ def get_recent_nodes(since: int = 0, limit: int = 200) -> dict:
     `dropped_older` means the log wrapped and some ids were lost — read it more
     often, or take the ids straight off `place_prefab` / `generate_dungeon`,
     which report their own.
-
-    since: return assignments after this sequence number (0 = everything held).
-    limit: maximum rows to return.
     """
     return bridge.request("get_recent_nodes", since=since, limit=limit)
 
 
 @tool()
-def get_tool_layer(tool: str) -> dict:
+def get_tool_layer(
+    tool: Annotated[
+        str,
+        Field(
+            description=(
+                "Tool name with layers, e.g. 'ObjectTool', 'PathTool', "
+                "'PatternShapeTool'; a tool without layers is refused."
+            )
+        ),
+    ],
+) -> dict:
     """Read which layer a tool draws on, and the range of layers that exist.
 
     Layers stack: lower numbers sit under higher ones. Values run from -500 to
@@ -6875,14 +9259,32 @@ def get_tool_layer(tool: str) -> dict:
     default for every tool except MaterialBrush, which starts at -400 so floors
     sit under everything.
 
-    tool: e.g. "ObjectTool", "PathTool", "PatternShapeTool". A tool without
-        layers is refused, and the error lists the ones that have them.
+    A tool without layers is refused, and the error lists the ones that have
+    them.
     """
     return bridge.request("get_tool_layer", tool=tool)
 
 
 @tool()
-def set_tool_layer(tool: str, layer: int) -> dict:
+def set_tool_layer(
+    tool: Annotated[
+        str,
+        Field(
+            description=(
+                "Tool name with layers, e.g. 'ObjectTool', 'PathTool', 'PatternShapeTool'."
+            )
+        ),
+    ],
+    layer: Annotated[
+        int,
+        Field(
+            description=(
+                "Layer VALUE, a multiple of 100 from -500 to 900 (1100 with the "
+                "Unofficial Patch), not a menu index."
+            )
+        ),
+    ],
+) -> dict:
     """Set which layer a tool draws on, for everything it places afterwards.
 
     Use it to put a rug under furniture, a bridge over water, or roots below
@@ -6892,29 +9294,44 @@ def set_tool_layer(tool: str, layer: int) -> dict:
     Check `applied` in the response: Dungeondraft silently keeps its current
     layer if it will not accept the one you asked for, and the response reports
     what the tool actually holds rather than what you requested.
-
-    tool: e.g. "ObjectTool", "PathTool", "PatternShapeTool".
-    layer: layer VALUE, a multiple of 100 from -500 to 900 — not a menu index —
-      or 1100 when the Unofficial Patch is loaded.
     """
     return bridge.request("set_tool_layer", tool=tool, layer=layer)
 
 
 @tool()
-def select_tool(tool: str) -> dict:
+def select_tool(
+    tool: Annotated[
+        str, Field(description="Exact tool name, e.g. 'ObjectTool', 'SelectTool', 'WallTool'.")
+    ],
+) -> dict:
     """Select a tool in Dungeondraft's UI, as clicking its button would.
 
-    Mostly useful for leaving the editor on a sensible tool when you are done,
-    so the person who takes over is not looking at whichever tool your last
-    call happened to need.
-
-    tool: exact tool name, e.g. "ObjectTool", "SelectTool", "WallTool".
+    Changes only which tool the editor shows as active: no map element, layer
+    or setting changes, and it takes no part in undo history (it does not
+    discard redo). Mostly useful for leaving the editor on a sensible tool when
+    you are done, so the person who takes over is not looking at whichever tool
+    your last call happened to need. Returns `tool` (the active tool now), `was`
+    (the one before) and `applied`, which is false if the editor kept another
+    tool. An unknown name is refused; list_tool_controls takes the same names.
+    Do not use it to prepare a drawing: the typed tools (draw_wall,
+    place_object and the like) select what they need themselves.
     """
     return bridge.request("select_tool", tool=tool)
 
 
 @tool()
-def inspect_dungeondraft_installation(live: bool = False) -> dict:
+def inspect_dungeondraft_installation(
+    live: Annotated[
+        bool,
+        Field(
+            description=(
+                "Also authenticate a read-only ping to report the running mod's "
+                "root, process id and source identity (default false: no "
+                "connection)."
+            )
+        ),
+    ] = False,
+) -> dict:
     """Report bridge-install health; by default, no token or live connection is used.
 
     Check the folder recorded as `[Mods] mods_directory` in config.ini, or the
@@ -6979,10 +9396,38 @@ def inspect_dungeondraft_installation(live: bool = False) -> dict:
 
 @tool()
 def install_dungeondraft_bridge(
-    mods_dir: str = "",
-    confirm: bool = False,
-    replace: bool = False,
-    move_other_copies: bool = False,
+    mods_dir: Annotated[
+        str,
+        Field(
+            description=(
+                "Dungeondraft mods folder to install into; omit to list candidate folders."
+            )
+        ),
+    ] = "",
+    confirm: Annotated[
+        bool,
+        Field(
+            description=("true performs the install; false (default) only previews the actions.")
+        ),
+    ] = False,
+    replace: Annotated[
+        bool,
+        Field(
+            description=(
+                "Replace a bridge already there; the old one is moved to a backup, "
+                "never deleted (default false)."
+            )
+        ),
+    ] = False,
+    move_other_copies: Annotated[
+        bool,
+        Field(
+            description=(
+                "Also back up other bridge copies found in that folder (default "
+                "false); only with the user's agreement."
+            )
+        ),
+    ] = False,
 ) -> dict:
     """Install or update the bundled bridge mod in Dungeondraft's mods folder.
 

@@ -162,3 +162,30 @@ def test_preview_returns_sizes_as_data(monkeypatch, tmp_path):
     assert facts["drawn"][0] == [10, 20, 200, 400]
     assert facts["woxels_per_cell"] == 512
     assert facts["assets"] == ["res://a.png", "res://gone.png"]
+
+
+def test_modify_object_sends_text_edits(monkeypatch):
+    sent = {}
+
+    def request(command, **params):
+        sent.update(params)
+        return {"kind": "text", "text": "Inn", "size": 48}
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    server.modify_object(9, text="Inn", size=48, color="#aa2200", font="Libre Baskerville")
+    assert sent == {
+        "id": 9,
+        "text": "Inn",
+        "size": 48,
+        "color": "#aa2200",
+        "font": "Libre Baskerville",
+    }
+
+
+@pytest.mark.parametrize(
+    "edit", [{"text": "  "}, {"size": 0}, {"size": 513}, {"size": True}, {"font": ""}]
+)
+def test_modify_object_refuses_bad_text_edits(calls, edit):
+    with pytest.raises(ValidationError):
+        server.modify_object(9, **edit)
+    assert calls == []

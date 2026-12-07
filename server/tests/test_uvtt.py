@@ -557,3 +557,21 @@ def test_a_refused_trace_keeps_the_import_report(tmp_path, fake_map, monkeypatch
     result = server.import_dd2vtt(str(_export(tmp_path)), confirm=True)
     assert result["changed"] is True and len(result["wall_ids"]) == 1
     assert "TraceImage" in result["trace"]["error"]
+
+
+def test_build_prefers_dungeondrafts_own_object_outlines():
+    """Outlines read from Dungeondraft replace the boxes drawn from blockers."""
+    blockers = [{"block_light": True, "opaque_bounds": [0, 0, 256, 256]}]
+    outline = [{"x": 1.5, "y": 2.0}, {"x": 2.5, "y": 2.0}, {"x": 2.0, "y": 3.25}]
+    document = uvtt.build(
+        size_tiles=(10, 10),
+        pixels_per_grid=100,
+        walls=[],
+        portals=[],
+        lights=[],
+        blockers=blockers,
+        ambient=None,
+        image_png=base64.b64decode(_png(40, 40)),
+        object_outlines=[outline],
+    )
+    assert document["objects_line_of_sight"] == [outline]

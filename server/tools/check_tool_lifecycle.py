@@ -22,6 +22,10 @@ DELIBERATE = {
     "_prefab_controls": "helper; its callers enable the tool",
     "_wall_color": "read-only property access, verified working without Enable",
     "_add_text": "verified working without Enable",
+    "_paint_text": (
+        "the code _add_text used, moved out for modify_object; checked against Dungeondraft "
+        "without Enable for add_text, edits and undo"
+    ),
     "_clear_selection": "only calls DeselectAll",
     "_describe": "read-only GetSelectableType",
     "_prop_detach_error": "read-only GetSelectableType, same classification as _describe",

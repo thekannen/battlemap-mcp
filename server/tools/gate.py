@@ -43,6 +43,8 @@ CHECKS: list[tuple[str, list[str], pathlib.Path, bool]] = [
     ("ruff format", [PYTHON, "-m", "ruff", "format", "--check", "."], SERVER, False),
     ("ruff lint", [PYTHON, "-m", "ruff", "check", "."], SERVER, False),
     ("gdscript", [PYTHON, "tools/check_gdscript.py"], SERVER, False),
+    # Skips unless GODOT_3_4_2 names a stock Godot 3.4.2 binary.
+    ("gdscript compile", [PYTHON, "tools/check_gdscript_compile.py"], SERVER, False),
     ("command contract", [PYTHON, "tools/check_command_contract.py"], SERVER, False),
     ("tool lifecycle", [PYTHON, "tools/check_tool_lifecycle.py"], SERVER, False),
     ("engine guards", [PYTHON, "tools/check_engine_guards.py"], SERVER, False),
@@ -125,13 +127,23 @@ def main() -> int:
     args = parser.parse_args()
 
     failures: list[tuple[str, str]] = []
+    skipped: list[str] = []
     for label, argv, cwd, slow in CHECKS:
         if slow and args.quick:
             print(f"  skip  {label}")
             continue
         result = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
         if result.returncode == 0:
-            print(f"  ok    {label}")
+            # A check that skips itself exits 0; say so rather than show a pass.
+            reason = next(
+                (line for line in (result.stdout or "").splitlines() if line.startswith("SKIPPED")),
+                None,
+            )
+            if reason:
+                print(f"  ok    {label}  {reason}")
+                skipped.append(label)
+            else:
+                print(f"  ok    {label}")
             continue
         print(f"  FAIL  {label}")
         output = ((result.stdout or "") + (result.stderr or "")).strip()
@@ -147,6 +159,8 @@ def main() -> int:
         # Not a failure: it says what a pass here does and does not show.
         print(f"\n{warning}")
 
+    if skipped:
+        print(f"\nSKIPPED (passed without running): {', '.join(skipped)}")
     if not failures:
         print("\nall checks passed")
         return 0

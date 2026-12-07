@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 import pytest
 
 from battlemap_mcp import signed_manifest as sm
-from tests.signing_helpers import content, entry, manifest, new_key, signed
+from tests.signing_helpers import NEWER, content, entry, manifest, new_key, signed
 
 NOW = datetime(2026, 11, 30, tzinfo=UTC)
 
@@ -36,8 +36,8 @@ def test_a_valid_manifest_verifies_and_reports_its_fields(key):
     raw, signature = signed(manifest(files=[entry("b.zip", b"bb"), entry("a.zip", b"a")]), private)
     result = verify(raw, signature, (public,))
     assert result.kind == "release"
-    assert result.version == "1.5.1"
-    assert result.version_tuple == (1, 5, 1)
+    assert result.version == NEWER
+    assert result.version_tuple == tuple(int(part) for part in NEWER.split("."))
     assert result.sequence == 7
     assert result.minimum_protocol == 25
     assert [f.name for f in result.files] == ["a.zip", "b.zip"]

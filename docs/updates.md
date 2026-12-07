@@ -108,6 +108,8 @@ terminal; `--yes` alone is refused. That guards against mistakes; it is not a
 security boundary, since any program running as you, an assistant with a shell
 included, can do what you can.
 
-Setting `BATTLEMAP_MCP_UPDATE_CHECK=0` stops all of it, the typed command
-included, and wins over the panel either way. Your assistant can read these
+Setting `BATTLEMAP_MCP_UPDATE_CHECK=0` stops all of it and wins over the panel
+either way. The typed command reads it from its own terminal: set it for your
+user account to stop that command too. Set only in your AI client's settings
+for this server, it does not reach a command you type. Your assistant can read these
 settings but cannot change them.

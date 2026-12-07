@@ -55,7 +55,7 @@ const CREATE_CMDS := [
 	"import_image", "place_object", "draw_wall", "draw_path", "add_light",
 	"add_portal", "add_roof", "add_text", "duplicate_object",
 ]
-const TRANSFORM_CMDS := ["move_element", "modify_object"]
+const TRANSFORM_CMDS := ["move_element", "modify_object", "reshape_wall"]
 
 const DELETE_CMDS := ["delete_element"]
 
@@ -70,6 +70,8 @@ const MAX_FILL_POINTS := 2000
 
 const MAX_MATERIAL_SIZE := 6
 const MAX_TEXT_SIZE := 512
+# Points in one wall that merge_walls and reshape_wall accept.
+const MAX_WALL_POINTS := 512
 
 const MAX_FILE_BATCH_ITEMS := 1000
 # scatter_objects' avoid_rects, each checked on every attempt.
@@ -205,7 +207,7 @@ const SAFE_DURING_SAVE := [
 
 const MAP_UNCHANGED_CMDS := ["set_camera", "fit_elements", "focus_element", "save_map",
 	"select_elements", "clear_selection", "select_tool", "set_tool_layer",
-	"set_save_directory", "set_grid", "set_level"]
+	"set_save_directory", "set_grid", "set_level", "vtt_object_outlines"]
 
 # Commands whose handler pushes its own history op, so _build_op returning null
 # for them does not mean "outside history".
@@ -1599,14 +1601,13 @@ func _apply_props(node, snap):
 		node.set("rect_position", snap["rect_position"])
 	if snap.has("portal_direction"): node.Direction = snap["portal_direction"]
 	if snap.has("wall_points"):
-		node.Points = PoolVector2Array(snap["wall_points"])
+		var moves := []
 		for entry in snap["wall_portals"]:
 			var portal = Global.World.GetNodeByID(int(entry["id"]))
 			if portal != null:
-				portal.position = entry["position"]
-				portal.rotation = entry["rotation"]
-				portal.Direction = entry["direction"]
-		node.RemakeLines()
+				moves.append({ "node": portal, "position": entry["position"],
+					"direction": entry["direction"], "rotation": entry["rotation"] })
+		_set_wall_geometry(node, PoolVector2Array(snap["wall_points"]), moves)
 	if snap.get("block_light") != null:
 		# Through the same helper, so undo goes through the occluder lifecycle
 		# rather than setting a property the occluders then contradict.
@@ -1624,6 +1625,17 @@ func _apply_props(node, snap):
 		node.energy = snap["light"]["energy"]
 		node.texture_scale = snap["light"]["range"]
 		node.shadow_enabled = snap["light"]["shadows"]
+	if snap.get("text") != null:
+		# Every text snapshot carries these, so a plain move's undo arrives
+		# here too: repaint (through TextTool) only when something differs.
+		var want = snap["text"]
+		if _text_differs(node, want):
+			node.text = want["text"]
+			_paint_text(node, int(want["size"]), want["color"], str(want["font"]))
+
+func _text_differs(node, want) -> bool:
+	return node.text != want["text"] or int(node.fontSize) != int(want["size"]) \
+		or node.fontColor != want["color"] or str(node.fontName) != str(want["font"])
 
 func _generate_dungeon(req : Dictionary) -> Dictionary:
 	if not Global.Editor.Tools.has("Generator"):
@@ -2319,7 +2331,7 @@ func _terrain_slots(level) -> Array:
 func _level_for_history(level_id : int):
 	if level_id < 0:
 		return Global.World.GetCurrentLevel()
-	var level = Global.World.GetLevelByID(level_id)
+	var level = _level_by_id(level_id)
 	if level == null:
 		print("[mcp-bridge] history entry names level %d, which no longer exists" % level_id)
 	return level
@@ -2508,9 +2520,19 @@ func _snapshot(node) -> Dictionary:
 	if _is_light(node):
 		s["light"] = { "color": node.color, "energy": node.energy,
 			"range": node.texture_scale, "shadows": node.shadow_enabled }
+	if _is_text(node):
+		s["text"] = { "text": node.text, "size": int(node.fontSize),
+			"color": node.fontColor, "font": str(node.fontName) }
 	return s
 
 # Why an edit cannot run right now (paused, saving, exporting), or null.
+# The refusal for a command that must not overlap a save; why says what the
+# overlap would do.
+func _saving_refusal(why : String) -> Dictionary:
+	return _err(("Dungeondraft is saving %s right now%s, and %s. Retry in a moment; " +
+		"get_status reports saving.in_flight.")
+		% [_save_path, (" (an automatic backup)" if _save_is_backup else ""), why])
+
 func _edit_refusal(cmd):
 	# The user paused the assistant from the panel. Reads, renders and status
 	# still answer, so an assistant can see why and say so; nothing that
@@ -2522,10 +2544,7 @@ func _edit_refusal(cmd):
 			"Pause before editing again.")
 
 	if not (cmd in SAFE_DURING_SAVE) and _saving():
-		return _err(("Dungeondraft is saving %s right now%s, and edits made " +
-			"during a save are dropped from the file. Retry in a moment; " +
-			"get_status reports saving.in_flight.")
-			% [_save_path, (" (an automatic backup)" if _save_is_backup else "")])
+		return _saving_refusal("edits made during a save are dropped from the file")
 
 	if _export_running() and (cmd in UNSAFE_DURING_EXPORT or not (cmd in SAFE_DURING_SAVE)):
 		return _err(("export %s is still rendering (%d chunks so far), and it renders " +
@@ -2623,6 +2642,7 @@ func _safe_dispatch(req : Dictionary) -> Dictionary:
 		"place_objects": return _place_objects(req)
 		"check_objects": return _check_objects(req)
 		"merge_walls": return _merge_walls(req)
+		"reshape_wall": return _reshape_wall(req)
 		"draw_wall": return _draw_wall(req)
 		"draw_path": return _draw_path(req)
 		"add_light": return _add_light(req)
@@ -2648,10 +2668,14 @@ func _safe_dispatch(req : Dictionary) -> Dictionary:
 		"delete_elements": return _delete_elements(req)
 		# --- levels ---
 		"add_level": return _add_level(req)
+		"rename_level": return _rename_level(req)
+		"clone_level": return _clone_level(req)
+		"reorder_levels": return _reorder_levels(req)
 		"set_level": return _set_level(req)
 		# --- capture ---
 		"screenshot": return _screenshot(req)
 		"export_map": return _export_map(req)
+		"vtt_object_outlines": return _vtt_object_outlines(req)
 		"get_operation": return _get_operation(req)
 		# --- camera ---
 		"get_camera": return _get_camera()
@@ -4419,7 +4443,7 @@ func _delete_level(req : Dictionary) -> Dictionary:
 	# refuses rather than leaving the editor in a state the user cannot undo.
 	if Global.World.levels.size() <= 1:
 		return _err("refusing to delete the only level — a map must keep at least one")
-	var lv = Global.World.GetLevelByID(id)
+	var lv = _level_by_id(id)
 	if lv == null:
 		return _err("no level with id %d" % id)
 	var label = str(lv.Label)
@@ -4608,15 +4632,20 @@ func _bad_light_spec(spec) -> String:
 		return "'%s' is not a Lights asset; take one from list_assets(category='Lights')" % asset
 	return ""
 
+# The first read-only refusal an object request meets, or null. Both
+# _place_one_object and the dry run use it, so they never disagree.
+func _object_refusal(req : Dictionary):
+	var refusal = _refuse_modulate(req)
+	if refusal != null: return refusal
+	refusal = _bad_sorting(req)
+	if refusal != null: return refusal
+	refusal = _bad_layer(req)
+	if refusal != null: return refusal
+	return _bad_color(req, ["color", "modulate"])
+
 func _place_one_object(req : Dictionary) -> Dictionary:
-	var tint_error = _refuse_modulate(req)
-	if tint_error != null: return tint_error
-	var bad_place_object = _bad_sorting(req)
-	if bad_place_object != null: return bad_place_object
-	var bad_place_layer = _bad_layer(req)
-	if bad_place_layer != null: return bad_place_layer
-	var bad_place_color = _bad_color(req, ["color", "modulate"])
-	if bad_place_color != null: return bad_place_color
+	var refusal = _object_refusal(req)
+	if refusal != null: return refusal
 	var level = Global.World.GetCurrentLevel()
 	if level == null: return _err("no map open")
 	var tex = _asset_tex("Objects", req.get("asset", ""))
@@ -4666,9 +4695,12 @@ func _place_one_object(req : Dictionary) -> Dictionary:
 func _object_entry_problem(item, verdicts : Dictionary) -> Dictionary:
 	if typeof(item) != TYPE_DICTIONARY:
 		return { "error": " must be an object with at least an 'asset'", "tail": "" }
-	var tint_error = _refuse_modulate(item)
-	if tint_error != null:
-		return { "error": ": %s" % tint_error["error"], "tail": "" }
+	# The same read-only refusals _place_one_object makes, so a dry run never
+	# says would_place for an entry the real batch refuses.
+	var refusal = _object_refusal(item)
+	if refusal != null:
+		var tail = "" if _refuse_modulate(item) != null else ", so nothing was placed"
+		return { "error": ": %s" % refusal["error"], "tail": tail }
 	var asset = str(item.get("asset", ""))
 	if asset == "":
 		return { "error": " has no 'asset'", "tail": "" }
@@ -5447,7 +5479,7 @@ func _room_rollback(wall_ids : Array, floor_error) -> Dictionary:
 			% str(floor_error))
 	return _err(("the room could not be completed (%s), and the walls drawn for it " +
 		"(ids %s) could NOT be removed. Delete them before retrying, or the retry " +
-		"will leave two walls on top of each other.") % [str(floor_error), ", ".join(left)])
+		"will leave two walls on top of each other.") % [str(floor_error), PoolStringArray(left).join(", ")])
 
 func _build_room(req : Dictionary) -> Dictionary:
 	var level = Global.World.GetCurrentLevel()
@@ -5562,14 +5594,8 @@ func _add_text(req : Dictionary) -> Dictionary:
 	if bad_text_color != null: return bad_text_color
 	var level = Global.World.GetCurrentLevel()
 	if level == null: return _err("no map open")
-	# An empty string creates an invisible element that still occupies an id and
-	# still counts in get_status — junk the caller cannot see to clean up.
-	if str(req.get("text", "")).strip_edges() == "":
-		return _err("'text' must not be empty — an empty label is invisible on the map")
-	# The font is rebuilt at this size on the editor thread, so bound it.
-	if req.has("size") and (not (typeof(req["size"]) in [TYPE_INT, TYPE_REAL]) \
-			or int(req["size"]) < 1 or int(req["size"]) > MAX_TEXT_SIZE):
-		return _err("'size' must be a font size from 1 to %d; got %s" % [MAX_TEXT_SIZE, str(req["size"])])
+	var bad_text = _bad_text_fields(req, true)
+	if bad_text != null: return bad_text
 	var text = level.Texts.CreateText()
 	_mark_saveable(text)
 	# A Text extends LineEdit (a Control): place it via rect_position, not the
@@ -5581,26 +5607,71 @@ func _add_text(req : Dictionary) -> Dictionary:
 	if size <= 0:
 		size = 32
 	var col = _color(req.get("color", ""), Color(0, 0, 0, 1))
-	var font_name = str(req.get("font", text.fontName))
-	if req.has("font"):
-		text.SetFont(font_name, size)
+	_paint_text(text, size, col, str(req.get("font", "")))
+	return _ok({ "id": _id(text), "size": text.fontSize, "color": "#" + _html(text.fontColor, false) })
+
+func _paint_text(text, size : int, col : Color, font_name : String) -> void:
 	if Global.Editor.Tools.has("TextTool"):
 		var tt = Global.Editor.Tools["TextTool"]
 		var saved_size = tt.FontSize
 		var saved_color = tt.FontColor
+		var saved_focus = tt.focus
 		tt.FontSize = size
 		tt.FontColor = col
 		tt.focus = text
 		tt.UpdateText(text)
 		tt.FontSize = saved_size
 		tt.FontColor = saved_color
+		tt.focus = saved_focus
+		# "Null" is what a text never repainted reads; it is not a font.
+		if font_name == "" or font_name == "Null": font_name = str(text.fontName)
+		if font_name != "" and font_name != "Null": text.SetFont(font_name, size)
 	else:
 		# No tool available: best-effort direct set.
 		text.fontSize = size
 		text.fontColor = col
-		text.SetFont(font_name, size)
+		if font_name != "" and font_name != "Null": text.SetFont(font_name, size)
 		text.SetFontColor(col)
-	return _ok({ "id": _id(text), "size": text.fontSize, "color": "#" + _html(text.fontColor, false) })
+
+# A placed text's wording, size, colour and font. Undo restores all four from
+# the snapshot (_snapshot's "text").
+func _modify_text(req : Dictionary, node) -> Dictionary:
+	var bad_text_color = _bad_color(req, ["color"])
+	if bad_text_color != null: return bad_text_color
+	var refused = _refuse_keys(req, ["scale", "rotation", "shadow", "layer", "block_light",
+		"modulate", "energy", "range", "shadows"], "a text", "text, size, color and font")
+	if refused != null: return refused
+	var bad_text = _bad_text_fields(req, false)
+	if bad_text != null: return bad_text
+	if req.has("text"):
+		node.text = str(req["text"])
+	var size = int(req.get("size", node.fontSize))
+	var col = node.fontColor
+	if req.has("color") and str(req.get("color", "")) != "":
+		col = _color(req["color"], node.fontColor)
+	_paint_text(node, size, col, str(req.get("font", node.fontName)))
+	return _ok(_describe(node))
+
+# The text fields add_text and modify_object share. An empty string makes an
+# invisible element that still occupies an id and still counts in get_status;
+# the font is rebuilt at `size` on the editor thread, so that is bounded.
+func _bad_text_fields(req : Dictionary, text_required : bool):
+	if (text_required or req.has("text")) and str(req.get("text", "")).strip_edges() == "":
+		return _err("'text' must not be empty — an empty label is invisible on the map")
+	if req.has("size") and (not (typeof(req["size"]) in [TYPE_INT, TYPE_REAL])
+			or int(req["size"]) < 1 or int(req["size"]) > MAX_TEXT_SIZE):
+		return _err("'size' must be a font size from 1 to %d; got %s" % [MAX_TEXT_SIZE, str(req["size"])])
+	if req.has("font") and (typeof(req["font"]) != TYPE_STRING or str(req["font"]) == ""):
+		return _err("'font' must be a font name")
+	return null
+
+# Refuse modify_object keys that do not apply to an element's kind.
+func _refuse_keys(req : Dictionary, keys : Array, kind : String, takes : String):
+	for key in keys:
+		if req.has(key):
+			return _err(("'%s' does not apply to %s; %s takes %s. No changes were made.")
+				% [key, kind, kind, takes])
+	return null
 
 # ---------------------------------------------------------------------------
 # Terrain
@@ -6221,13 +6292,7 @@ func _transform_group(group, offset : Vector2, angle : float, centre : Vector2) 
 			node.position = Vector2()
 			node.rotation = 0
 			node.scale = Vector2(1, 1)
-			node.Points = pts
-			for entry in portals:
-				var portal = entry["node"]
-				portal.position = entry["position"]
-				portal.Direction = entry["direction"]
-				portal.rotation = entry["rotation"]
-			node.RemakeLines()
+			_set_wall_geometry(node, pts, portals)
 		elif _is_text(node):
 			# Keep text labels upright while moving their anchors.
 			node.rect_position = centre + offset + (node.rect_position - centre).rotated(angle)
@@ -6274,6 +6339,12 @@ func _modify_object(req : Dictionary) -> Dictionary:
 	if pending != "": return _err(pending)
 	if _is_light(node):
 		return _modify_light(req, node)
+	if _is_text(node):
+		return _modify_text(req, node)
+	for key in ["text", "size", "font"]:
+		if req.has(key):
+			return _err(("'%s' applies to texts only; element %s is a %s. No changes " +
+				"were made.") % [key, str(req.get("id")), _kind_name(node)])
 
 	if req.has("color") and str(req.get("color", "")) != "":
 		return _err("colour is baked at placement and cannot be changed after: " +
@@ -6315,10 +6386,9 @@ func _modify_object(req : Dictionary) -> Dictionary:
 func _modify_light(req : Dictionary, node) -> Dictionary:
 	var bad_light_color = _bad_color(req, ["color"])
 	if bad_light_color != null: return bad_light_color
-	for key in ["scale", "rotation", "shadow", "layer", "block_light", "modulate"]:
-		if req.has(key):
-			return _err(("'%s' does not apply to a light; a light takes color, energy, " +
-				"range and shadows. No changes were made.") % key)
+	var refused = _refuse_keys(req, ["scale", "rotation", "shadow", "layer", "block_light",
+		"modulate", "text", "size", "font"], "a light", "color, energy, range and shadows")
+	if refused != null: return refused
 	if req.has("color") and str(req.get("color", "")) != "":
 		node.color = _color(req["color"], node.color)
 	if req.has("energy"):
@@ -6434,6 +6504,103 @@ func _add_level(req : Dictionary) -> Dictionary:
 		"level_count": Global.World.levels.size(),
 		"current_level_id": current.ID if current != null else -1,
 		"note": "the new level is NOT selected — call set_level(id) to draw on it" })
+
+func _level_by_id(id : int):
+	for lv in Global.World.levels:
+		if int(lv.ID) == id:
+			return lv
+	return null
+
+# The level a request's id names, or an error Dictionary.
+func _requested_level(value):
+	if not (typeof(value) in [TYPE_INT, TYPE_REAL]) or float(value) != float(int(value)):
+		return _err("a level id from list_levels (not its index) is required")
+	var lv = _level_by_id(int(value))
+	if lv == null:
+		return _err("no level with id %d" % int(value))
+	return lv
+
+func _bad_level_label(req : Dictionary):
+	var label = req.get("label")
+	if typeof(label) != TYPE_STRING or label.strip_edges() == "" or label.length() > 64:
+		return _err("'label' must be a level name of 1 to 64 characters")
+	return null
+
+# Rebuild the editor's level menu after a level is renamed, cloned or moved,
+# keeping the current level selected in it.
+func _refresh_level_menu() -> void:
+	if Global.Editor.has_method("UpdateLevelOptions"):
+		Global.Editor.UpdateLevelOptions()
+	var current = Global.World.GetCurrentLevel()
+	if current != null and Global.Editor.has_method("SetLevelOptionsByID"):
+		Global.Editor.SetLevelOptionsByID(int(current.ID))
+
+func _rename_level(req : Dictionary) -> Dictionary:
+	var lv = _requested_level(req.get("id"))
+	if typeof(lv) == TYPE_DICTIONARY: return lv
+	var bad_label = _bad_level_label(req)
+	if bad_label != null: return bad_label
+	var before = str(lv.Label)
+	lv.Label = req["label"].strip_edges()
+	_refresh_level_menu()
+	return _ok({ "id": int(lv.ID), "label": str(lv.Label), "was": before })
+
+func _clone_level(req : Dictionary) -> Dictionary:
+	var lv = _requested_level(req.get("id"))
+	if typeof(lv) == TYPE_DICTIONARY: return lv
+	var bad_label = _bad_level_label(req)
+	if bad_label != null: return bad_label
+	# A detach or attach another request queued this frame would be cloned in
+	# or out of the copy.
+	if not _tree_pending.empty():
+		return _err("another request moved an element into or out of the map a moment "
+			+ "ago and that has not finished; nothing was changed. Try again.")
+	var current = Global.World.GetCurrentLevel()
+	_clear_selection()
+	var copy = Global.World.CloneLevel(lv, req["label"].strip_edges())
+	if copy == null:
+		return _err("CloneLevel returned nothing")
+	_rearm_active_tool()
+	_refresh_level_menu()
+	var now = Global.World.GetCurrentLevel()
+	return _ok({ "id": int(copy.ID), "label": str(copy.Label), "source_id": int(lv.ID),
+		"level_count": Global.World.levels.size(),
+		"position": Global.World.levels.find(copy),
+		"current_level_id": int(now.ID) if now != null else -1,
+		"current_unchanged": now == current })
+
+func _reorder_levels(req : Dictionary) -> Dictionary:
+	var ids = req.get("ids")
+	var levels = Global.World.levels
+	if typeof(ids) != TYPE_ARRAY or ids.size() != levels.size():
+		return _err("'ids' must list every level id once, in the new order (list_levels)")
+	var order := []
+	for value in ids:
+		var lv = _requested_level(value)
+		if typeof(lv) == TYPE_DICTIONARY: return lv
+		if lv in order: return _err("level %d is listed twice" % int(lv.ID))
+		order.append(lv)
+	var current = Global.World.GetCurrentLevel()
+	_clear_selection()
+	Global.World.SetNewLevelOrder(order)
+	var position = Global.World.levels.find(current)
+	if position >= 0 and Global.World.GetCurrentLevel() != current:
+		Global.World.SetLevel(position, false)
+	_rearm_active_tool()
+	_refresh_level_menu()
+	var now := []
+	for lv in Global.World.levels:
+		now.append(int(lv.ID))
+	var wanted := []
+	for lv in order:
+		wanted.append(int(lv.ID))
+	var after = Global.World.GetCurrentLevel()
+	var out = { "ids": now, "current_level_id": int(after.ID) if after != null else -1 }
+	if now != wanted:
+		# The map HAS changed, so this is not an error: an error would skip the
+		# unsaved-edits count and the redo discard the dispatcher gives an ok.
+		out["warning"] = "SetNewLevelOrder left the levels as %s, not %s" % [str(now), str(wanted)]
+	return _ok(out)
 
 func _set_level(req : Dictionary) -> Dictionary:
 	if not req.has("id"):
@@ -6848,6 +7015,9 @@ func _settle_export(state : String, error : String) -> void:
 		if is_instance_valid(overlay):
 			overlay.visible = true
 	job["overlays_hidden"] = []
+	# A Universal VTT export staged its level; clear it if the exporter did not.
+	if job.get("format") == "dd2vtt" and Global.World != null and Global.World.get_SourceLevel() != null:
+		Global.World.RestoreLevelsPostExport()
 	job["state"] = state
 	job["error"] = error
 	job["finished_ms"] = OS.get_ticks_msec()
@@ -6888,6 +7058,22 @@ func _tick_export_job() -> void:
 		print("[mcp-bridge] export %s overdue after %d ms, %d chunks; still locked"
 			% [job["operation_id"], now - job["started_ms"], job["chunks_rendered"]])
 
+func _vtt_object_outlines(_req : Dictionary) -> Dictionary:
+	var level = Global.World.GetCurrentLevel()
+	if level == null:
+		return _err("no current level")
+	var position = Global.World.levels.find(level)
+	if position < 0:
+		return _err("the current level is not in the world's level list")
+	if Global.World.get_SourceLevel() != null:
+		return _err("an export has a level staged; wait for it to finish")
+	Global.World.SetSourceLevel(position)
+	var outlines = Global.Exporter.ExportObjectsLOS()
+	Global.World.RestoreLevelsPostExport()
+	if typeof(outlines) != TYPE_ARRAY:
+		return _err("Dungeondraft returned no object outlines")
+	return _ok({ "level_id": level.ID, "outlines": outlines })
+
 func _export_map(req : Dictionary) -> Dictionary:
 	_operation_serial += 1
 	var name = str(req.get("name", ""))
@@ -6908,8 +7094,14 @@ func _export_map(req : Dictionary) -> Dictionary:
 	if fmt == "png": mode = 0
 	elif fmt == "jpg" or fmt == "jpeg": mode = 1
 	elif fmt == "webp": mode = 2
-	else: return _err("unknown format '" + fmt + "'; use png, jpg or webp. " +
-		"Universal VTT only exports from Dungeondraft's own export window.")
+	elif fmt == "dd2vtt": mode = 3
+	else: return _err("unknown format '" + fmt + "'; use png, jpg, webp or dd2vtt.")
+
+	if mode == 3:
+		if _saving():
+			return _saving_refusal("a dd2vtt export stages a level that a save must not see")
+		if Global.World.levels.find(Global.World.GetCurrentLevel()) < 0:
+			return _err("the current level is not in the world's level list")
 	var pixels = _export_pixels(ppi)
 	if pixels[0] > EXPORT_MAX_PIXELS or pixels[1] > EXPORT_MAX_PIXELS:
 		var tiles = max(Global.World.WoxelDimensions.x, Global.World.WoxelDimensions.y) / 256.0
@@ -6947,6 +7139,9 @@ func _export_map(req : Dictionary) -> Dictionary:
 		"quality": quality, "quality_before": quality_before,
 		"grid": req.get("grid"), "grid_before": grid_before,
 		"overlays_hidden": overlays_hidden }
+
+	if mode == 3:
+		Global.World.SetSourceLevel(Global.World.levels.find(Global.World.GetCurrentLevel()))
 	Global.Exporter.Start(mode, ppi, path)
 	return _ok(_operation_view(_export_job))
 
@@ -9330,8 +9525,8 @@ func _merge_walls(req : Dictionary) -> Dictionary:
 			return _err("merge supports open automatic/manual walls, not loops or cave walls")
 		if wall.position != Vector2() or wall.rotation != 0 or wall.scale != Vector2(1, 1):
 			return _err("merge requires wall geometry baked into its points")
-		if wall.Points.size() < 2 or wall.Points.size() > 512:
-			return _err("each wall must have 2..512 points")
+		if wall.Points.size() < 2 or wall.Points.size() > MAX_WALL_POINTS:
+			return _err("each wall must have 2..%d points" % MAX_WALL_POINTS)
 		walls.append(wall)
 	var first = walls[0]
 	var second = walls[1]
@@ -9443,3 +9638,82 @@ func _apply_wall_merge(op, undoing : bool):
 	if survivor.Portals.empty(): survivor.RemakeLines()
 	if undoing and op.absorbed.Portals.empty(): op.absorbed.call_deferred("RemakeLines")
 	if not undoing: _detach_node(op.absorbed, int(op.absorbed_id))
+
+func _reshape_wall(req : Dictionary) -> Dictionary:
+	var node = _resolve(req)
+	if node == null: return _err("no element with id " + str(req.get("id")))
+	var pending = _tree_pending_error([node])
+	if pending != "": return _err(pending)
+	if not _is_wall(node):
+		return _err("element " + str(req.get("id")) + " is a " + _kind_name(node) + ", not a wall")
+	if not (int(node.Type) in [0, 1]):
+		return _err("reshape supports automatic and manual walls, not cave walls")
+	if node.position != Vector2() or node.rotation != 0 or node.scale != Vector2(1, 1):
+		return _err("the wall's geometry is not baked into its points; move_element it first")
+	var raw = req.get("points")
+	if typeof(raw) != TYPE_ARRAY or raw.size() > MAX_WALL_POINTS:
+		return _err("'points' must be a list of up to %d [x, y] pairs" % MAX_WALL_POINTS)
+	var pts = _points(raw)
+	if pts.size() != raw.size(): return _err("every point must be an [x, y] pair")
+	var loop = bool(node.Loop)
+	if pts.size() < (3 if loop else 2):
+		return _err("a looped wall needs at least 3 points" if loop else "'points' needs at least 2 points")
+	if not _simple_wall_run(pts):
+		return _err("the new run would overlap, cross itself, or repeat a point")
+	var n = pts.size()
+	if loop:
+		var a = pts[n - 1]
+		var b = pts[0]
+		if a.distance_to(b) <= 0.01: return _err("a looped wall's last point must not repeat its first")
+		for j in range(1, n - 2):
+			if Geometry.segment_intersects_segment_2d(a, b, pts[j], pts[j + 1]) != null:
+				return _err("the closing segment would cross the wall")
+	var old = PoolVector2Array(node.Points)
+	var portals = node.Portals
+	if not portals.empty() and n != old.size():
+		return _err(("this wall has %d point(s) and mounted doors or windows; keep the same " +
+			"point count so each one stays on its segment. No changes were made.") % old.size())
+	var pending_door = _tree_pending_error(portals)
+	if pending_door != "": return _err(pending_door)
+	var segments = n if loop else n - 1
+	var moves := []
+	for portal in portals:
+		var index = int(portal.WallPointIndex)
+		if index < 0 or index >= segments:
+			return _err("portal " + str(_id(portal)) + " names a segment this wall does not have")
+		var fraction = clamp(float(portal.WallDistance) - index, 0.0, 1.0)
+		var a0 = old[index]
+		var b0 = old[(index + 1) % n]
+		var a1 = pts[index]
+		var b1 = pts[(index + 1) % n]
+		var length = a1.distance_to(b1)
+		var radius = float(portal.get("Radius")) if portal.get("Radius") != null else 0.0
+		# A door must stay inside its segment, which also means it fits.
+		var along = fraction * length
+		if along < radius - 0.01 or length - along < radius - 0.01:
+			return _err(("portal %d is %d woxels wide and would hang past the end of its " +
+				"%d-woxel segment. No changes were made.") % [_id(portal), int(2.0 * radius), int(length)])
+		var turn = (b1 - a1).angle() - (b0 - a0).angle()
+		moves.append({ "node": portal, "segment": index, "along": along, "radius": radius,
+			"position": a1.linear_interpolate(b1, fraction),
+			"direction": Vector2(portal.Direction).rotated(turn).normalized(),
+			"rotation": portal.rotation + turn })
+	for i in range(moves.size()):
+		var m = moves[i]
+		for j in range(i + 1, moves.size()):
+			var o = moves[j]
+			if o.segment == m.segment and abs(o.along - m.along) < m.radius + o.radius - 0.01:
+				return _err(("portals %d and %d would overlap. No changes were made.") % [_id(m.node), _id(o.node)])
+	_set_wall_geometry(node, pts, moves)
+	var described := []
+	for m in moves:
+		described.append({ "id": _id(m.node), "position": _vec(m.position) })
+	return _ok({ "id": _id(node), "point_count": n, "loop": loop, "portals": described })
+
+func _set_wall_geometry(wall, pts : PoolVector2Array, moves : Array) -> void:
+	wall.Points = pts
+	for m in moves:
+		m.node.position = m.position
+		m.node.Direction = m.direction
+		m.node.rotation = m.rotation
+	wall.RemakeLines()

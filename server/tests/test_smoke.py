@@ -162,8 +162,19 @@ RULES_ON_TOOLS = {
 def test_tool_specific_rules_live_on_their_tool():
     """Moving a rule out of the instructions must not lose it."""
     # Line breaks are folded, so a rule may wrap in the description.
+    # A hard limit belongs in the parameter schema, so its descriptions count too.
     tools = {
-        t.name: " ".join((t.description or "").split()).lower()
+        t.name: " ".join(
+            " ".join(
+                [
+                    t.description or "",
+                    *(
+                        str(p.get("description") or "")
+                        for p in (t.input_schema.get("properties") or {}).values()
+                    ),
+                ]
+            ).split()
+        ).lower()
         for t in asyncio.run(server.mcp.list_tools())
     }
     missing = [

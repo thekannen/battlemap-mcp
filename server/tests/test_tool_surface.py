@@ -181,5 +181,7 @@ if __name__ == "__main__":
     # Only ever adds: a removed name fails the test above before this is needed.
     live = live_surface()
     current = json.loads(RECORD.read_text(encoding="utf-8"))
-    RECORD.write_text(regenerated(current, live, live_defaults(live)), encoding="utf-8")
+    RECORD.write_text(
+        regenerated(current, live, live_defaults(live)), encoding="utf-8", newline="\n"
+    )
     print(f"wrote {RECORD} ({len(recorded())} tools)")

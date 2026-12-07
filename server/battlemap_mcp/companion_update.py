@@ -357,7 +357,9 @@ def _update(confirm: bool, install_bridge: bool, *, typed: bool) -> dict[str, An
             "Automatic update checks are off (the Check for updates setting), so this "
             "one check is made because you asked; the setting stays off."
         )
-    latest = updates.latest()
+    # A preview is the user asking: check now. The yes that follows reuses the
+    # version the preview just cached, which is the one it showed them.
+    latest = updates.latest(fresh=not confirm)
     if latest is None:
         return _say(
             reply,

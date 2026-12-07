@@ -22,5 +22,15 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Install development dependencies
         run: python -m pip install -e "./server[dev]"
+      # The gate's GDScript compile check needs a stock Godot 3.4.2; it skips
+      # without one, so fetch the official headless build on Ubuntu only.
+      - name: Fetch Godot 3.4.2 (headless)
+        if: runner.os == 'Linux'
+        run: |
+          zip=Godot_v3.4.2-stable_linux_headless.64.zip
+          curl -fsSL -o "$RUNNER_TEMP/$zip" "https://github.com/godotengine/godot/releases/download/3.4.2-stable/$zip"
+          echo "3310b428e1cb22d3dbbafc76a2532735c6e4b2ce8eae2a1c43a9a466a8e5f36e3b580146dadd5c21230385d0a11ec51629de5a4992c465bef4270e54f7ccd7fa  $RUNNER_TEMP/$zip" | sha512sum -c -
+          unzip -q "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/godot"
+          echo "GODOT_3_4_2=$RUNNER_TEMP/godot/Godot_v3.4.2-stable_linux_headless.64" >> "$GITHUB_ENV"
       - name: Offline gate
         run: python server/tools/gate.py

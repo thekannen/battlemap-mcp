@@ -13,7 +13,13 @@ from pathlib import Path
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
-from battlemap_mcp import signed_manifest
+from battlemap_mcp import __version__, signed_manifest
+
+# One patch release past this build, so a version bump never makes it "current".
+_MAJOR, _MINOR, _PATCH = (int(part) for part in __version__.split("."))
+NEWER = f"{_MAJOR}.{_MINOR}.{_PATCH + 1}"
+# Another release, newer still: for a manifest naming the wrong version.
+LATER = f"{_MAJOR}.{_MINOR}.{_PATCH + 2}"
 
 
 def new_key() -> tuple[Ed25519PrivateKey, str]:
@@ -34,7 +40,7 @@ def content(path: str, data: bytes) -> dict:
 def manifest(
     *,
     kind: str = "release",
-    version: str = "1.5.1",
+    version: str = NEWER,
     sequence: int = 7,
     created: str = "2026-11-29T12:00:00Z",
     minimum_protocol: int = 25,

@@ -1,6 +1,6 @@
 [project]
 name = "battlemap-mcp"
-version = "1.5.0"
+version = "1.5.1"
 description = "MCP server bridging an LLM to a running Dungeondraft instance via its modding API"
 # The package index page. License texts must sit inside this folder to be
 # packaged, so LICENSE and NOTICE.md here are copies of the repository's.
