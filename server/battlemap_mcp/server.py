@@ -2844,6 +2844,8 @@ def place_objects(
     objects: Annotated[list[PlacedObject] | None, Field(max_length=BATCH_LIMIT)] = None,
     file: str = "",
     snap: str = "",
+    defaults: dict | None = None,
+    dry_run: bool = False,
 ) -> dict:
     """Place many objects at chosen positions in ONE call and ONE undo step.
 
@@ -2864,6 +2866,13 @@ def place_objects(
       of entries into the call. The reply is compact: `placed`, `id_ranges`
       ([first, last] runs of ids) and `colorable_without_color`.
 
+    defaults: fields for every entry that does not set them, e.g.
+      {"color": "#5c6b73"}; not asset, x or y. A file may hold its own beside
+      "objects"; this argument wins.
+
+    dry_run: place nothing; report every bad entry, not just the first:
+      would_place, problems (first 20), problem_count, out_of_bounds.
+
     Returns `objects`: one {id, position, layer} per entry, in the order you
     passed them (with `light_id` for an entry that has a `light`), plus `ids`.
     Entries placed from a colourable asset with no color are listed in the
@@ -2879,8 +2888,9 @@ def place_objects(
     """
     if file and objects:
         raise ValidationError("give objects or file, not both")
+    file_defaults: dict = {}
     if file:
-        entries: list = _batch_file(file)
+        entries, file_defaults = _batch_file(file)
         limit = FILE_BATCH_LIMIT
     else:
         entries = list(objects or [])
@@ -2892,6 +2902,9 @@ def place_objects(
             f"{len(entries)} objects is past the {limit} one call places; "
             "split it, or use scatter_objects for incidental detail"
         )
+    entries = _merged_entries(entries, {**file_defaults, **(defaults or {})})
+    if dry_run:
+        return _check_entries(entries, snap)
     items = [_batch_params(entry, f"objects[{index}]") for index, entry in enumerate(entries)]
     grid, snap_info = _snap_grid(snap)
     for item in items:
@@ -2931,8 +2944,97 @@ def _wsl_hint(file: str) -> str:
     )
 
 
-def _batch_file(file: str) -> list:
-    """The entries of a place_objects batch file, or a ValidationError saying why not."""
+DRY_RUN_PROBLEMS_SHOWN = 20
+
+
+def _check_entries(entries: list, snap: str) -> dict:
+    """place_objects(dry_run=True): every problem in the batch, placing nothing.
+
+    The bridge's check is a command of its own, check_objects, never a flag on
+    place_objects: a bridge too old to know it refuses the command, where it
+    would have ignored a flag and placed the batch.
+    """
+    problems: list[tuple[int, str]] = []
+    kept: list[int] = []
+    items: list[dict] = []
+    for index, entry in enumerate(entries):
+        try:
+            items.append(_batch_params(entry, f"objects[{index}]"))
+        except ValidationError as refused:
+            problems.append((index, str(refused)))
+            continue
+        kept.append(index)
+    grid, snap_info = _snap_grid(snap)
+    for item in items:
+        if "x" in item and "y" in item:
+            item["x"], item["y"] = _snap_xy(grid, item["x"], item["y"])
+    try:
+        checked = bridge.request("check_objects", objects=items) if items else None
+    except BridgeCommandError as exc:
+        if not str(exc).startswith("unknown cmd"):
+            raise
+        raise BridgeCommandError(
+            "The Dungeondraft bridge predates dry_run, so it could not check the batch; "
+            "nothing was placed. Install the bridge from this companion "
+            "(install_dungeondraft_bridge) and restart Dungeondraft."
+        ) from exc
+    return _with_snap(_dry_run_reply(problems, kept, checked), snap_info)
+
+
+def _dry_run_reply(
+    server_problems: list[tuple[int, str]], kept: list[int], checked: dict | None
+) -> dict:
+    """One dry-run reply from the problems found here and the bridge's check.
+
+    The bridge saw only the entries in `kept`, so its index i is entry kept[i];
+    its `error` is the text that follows "objects[i]".
+    """
+    problems = list(server_problems)
+    refused: set[int] = set()
+    for found in (checked or {}).get("problems", []):
+        index = kept[int(found["index"])]
+        refused.add(index)
+        problems.append((index, f"objects[{index}]{found['error']}"))
+    problems.sort(key=lambda problem: problem[0])
+    return {
+        "dry_run": True,
+        "would_place": len(kept) - len(refused),
+        "problems": [message for _, message in problems[:DRY_RUN_PROBLEMS_SHOWN]],
+        "problem_count": len(problems),
+        "out_of_bounds": int((checked or {}).get("out_of_bounds", 0)),
+    }
+
+
+_PER_ENTRY_FIELDS = ("asset", "x", "y")
+
+
+def _merged_entries(entries: list, defaults: dict) -> list:
+    """Each entry laid over `defaults`; fields an entry sets itself win.
+
+    A PlacedObject counts only the fields its caller set, so a model's own
+    defaults (layer 100, no color) never override `defaults`. Anything that is
+    neither a dict nor a PlacedObject passes through for _batch_params to refuse.
+    """
+    for key in _PER_ENTRY_FIELDS:
+        if key in defaults:
+            raise ValidationError(f"defaults may not set {key}: give asset, x and y on each entry")
+    for key in defaults:
+        if key not in PlacedObject.model_fields:
+            fields = ", ".join(f for f in PlacedObject.model_fields if f not in _PER_ENTRY_FIELDS)
+            raise ValidationError(f"defaults has no field {key!r}; it may set {fields}")
+    if not defaults:
+        return entries
+    merged: list = []
+    for entry in entries:
+        if isinstance(entry, PlacedObject):
+            entry = entry.model_dump(exclude_unset=True)
+        merged.append({**defaults, **entry} if isinstance(entry, dict) else entry)
+    return merged
+
+
+def _batch_file(file: str) -> tuple[list, dict]:
+    """A place_objects batch file's entries and its defaults ({} when it has none),
+    or a ValidationError saying why not."""
     path = Path(file)
     if not path.is_absolute():
         raise ValidationError("file must be an absolute path to a .json file" + _wsl_hint(file))
@@ -2948,11 +3050,15 @@ def _batch_file(file: str) -> list:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValidationError(f"{file} is not readable JSON: {exc}") from exc
+    file_defaults: object = {}
     if isinstance(data, dict):
+        file_defaults = data.get("defaults", {})
         data = data.get("objects")
     if not isinstance(data, list):
         raise ValidationError(f'{file} must hold a list of entries, or {{"objects": [...]}}')
-    return data
+    if not isinstance(file_defaults, dict):
+        raise ValidationError(f"{file}: defaults must be an object of entry fields")
+    return data, file_defaults
 
 
 def _batch_params(entry: object, where: str) -> dict:

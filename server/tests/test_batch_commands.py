@@ -14,7 +14,7 @@ import pytest
 from mcp.client import Client
 
 from battlemap_mcp import server
-from battlemap_mcp.errors import ValidationError
+from battlemap_mcp.errors import BridgeCommandError, ValidationError
 
 
 @pytest.fixture
@@ -236,3 +236,150 @@ def test_objects_and_file_are_exclusive(calls, tmp_path):
 def test_inline_batches_keep_their_cap_of_100(calls):
     with pytest.raises(ValidationError, match="past the 100"):
         server.place_objects([{"asset": "res://a.png"}] * 101)
+
+
+def test_defaults_fill_every_entry(calls):
+    server.place_objects(
+        [{"asset": "res://a.png"}, {"asset": "res://b.png", "color": "#ff0000"}],
+        defaults={"color": "#5c6b73", "layer": 200},
+    )
+    sent = calls[0][1]["objects"]
+    assert [o["color"] for o in sent] == ["#5c6b73", "#ff0000"]
+    assert all(o["layer"] == 200 for o in sent)
+
+
+def test_defaults_lose_to_fields_set_on_a_model_entry(calls):
+    server.place_objects(
+        [
+            server.PlacedObject(asset="res://a.png"),
+            server.PlacedObject(asset="res://a.png", layer=300),
+        ],
+        defaults={"layer": 200},
+    )
+    assert [o["layer"] for o in calls[0][1]["objects"]] == [200, 300]
+
+
+def test_a_file_may_carry_defaults_and_the_argument_wins(calls, tmp_path):
+    path = _write(
+        tmp_path,
+        {"defaults": {"color": "#111111", "layer": 200}, "objects": [{"asset": "res://a.png"}]},
+    )
+    server.place_objects(file=path, defaults={"color": "#222222"})
+    [entry] = calls[0][1]["objects"]
+    assert entry["color"] == "#222222" and entry["layer"] == 200
+
+
+def test_file_defaults_must_be_an_object(calls, tmp_path):
+    path = _write(tmp_path, {"defaults": [1], "objects": [{"asset": "res://a.png"}]})
+    with pytest.raises(ValidationError, match="defaults"):
+        server.place_objects(file=path)
+    assert calls == []
+
+
+@pytest.mark.parametrize(("key", "value"), [("asset", "res://b.png"), ("x", 5), ("y", 5)])
+def test_defaults_may_not_set_per_entry_fields(calls, key, value):
+    with pytest.raises(ValidationError, match=f"defaults may not set {key}"):
+        server.place_objects([{"asset": "res://a.png"}], defaults={key: value})
+    assert calls == []
+
+
+def test_a_bad_default_is_reported_on_the_entry(calls):
+    with pytest.raises(ValidationError, match=r"objects\[0\]"):
+        server.place_objects([{"asset": "res://a.png"}], defaults={"layer": 150})
+    assert calls == []
+
+
+@pytest.fixture
+def checks(monkeypatch):
+    sent: list[tuple[str, dict]] = []
+
+    def request(command, **params):
+        sent.append((command, params))
+        gone = [
+            {"index": i, "error": f": '{entry['asset']}' is not in the map's packs"}
+            for i, entry in enumerate(params["objects"])
+            if entry["asset"] == "res://gone.png"
+        ]
+        return {
+            "would_place": len(params["objects"]) - len(gone),
+            "problems": gone,
+            "out_of_bounds": 2,
+        }
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    return sent
+
+
+def test_a_dry_run_asks_the_bridge_to_check_never_to_place(checks):
+    server.place_objects([{"asset": "res://a.png"}, {"asset": "res://b.png"}], dry_run=True)
+    [(command, params)] = checks
+    # An older bridge answers an unknown command with an error and places
+    # nothing; it would ignore a dry_run flag on place_objects and place.
+    assert command == "check_objects"
+    assert "dry_run" not in params and len(params["objects"]) == 2
+
+
+def test_dry_run_merges_server_and_bridge_problems_by_original_index(checks):
+    out = server.place_objects(
+        [
+            {"asset": "res://a.png", "layer": 150},  # 0: refused here
+            {"asset": "res://a.png"},  # sent as 0
+            {"asset": "res://gone.png"},  # sent as 1: refused by the bridge
+        ],
+        dry_run=True,
+    )
+    [(_, params)] = checks
+    assert len(params["objects"]) == 2
+    assert out["dry_run"] is True
+    assert out["problems"][0].startswith("objects[0].layer")
+    assert out["problems"][1] == "objects[2]: 'res://gone.png' is not in the map's packs"
+    assert out["problem_count"] == 2 and out["would_place"] == 1
+    assert out["out_of_bounds"] == 2
+
+
+def test_dry_run_caps_problems_at_20_and_skips_the_bridge_when_nothing_passed(checks):
+    out = server.place_objects([{"asset": "res://a.png", "layer": 150}] * 30, dry_run=True)
+    assert len(out["problems"]) == 20 and out["problem_count"] == 30
+    assert out["problems"][19].startswith("objects[19]")
+    assert checks == []
+    assert out["would_place"] == 0 and out["out_of_bounds"] == 0
+
+
+def test_dry_run_still_refuses_caps_empty_and_both(checks, tmp_path):
+    with pytest.raises(ValidationError, match="past the 1000"):
+        server.place_objects(file=_write(tmp_path, [{"asset": "res://a.png"}] * 1001), dry_run=True)
+    with pytest.raises(ValidationError, match="empty"):
+        server.place_objects([], dry_run=True)
+    with pytest.raises(ValidationError, match="defaults may not set x"):
+        server.place_objects([{"asset": "res://a.png"}], defaults={"x": 1}, dry_run=True)
+    assert checks == []
+
+
+def test_a_dry_run_of_a_file_checks_with_its_defaults(checks, tmp_path):
+    path = _write(
+        tmp_path, {"defaults": {"color": "#5c6b73"}, "objects": [{"asset": "res://a.png"}]}
+    )
+    server.place_objects(file=path, dry_run=True)
+    [(_, params)] = checks
+    assert params["objects"][0]["color"] == "#5c6b73"
+
+
+def test_without_dry_run_nothing_changes(calls):
+    server.place_objects([{"asset": "res://a.png"}])
+    [(command, params)] = calls
+    assert command == "place_objects" and set(params) == {"objects"}
+
+
+def test_an_unknown_default_is_refused_by_name(calls):
+    with pytest.raises(ValidationError, match="defaults has no field 'colour'"):
+        server.place_objects([{"asset": "res://a.png"}] * 3, defaults={"colour": "#111111"})
+    assert calls == []
+
+
+def test_a_bridge_without_check_objects_says_what_to_do(monkeypatch):
+    def request(command, **params):
+        raise BridgeCommandError(f"unknown cmd: {command}")
+
+    monkeypatch.setattr(server.bridge, "request", request)
+    with pytest.raises(BridgeCommandError, match="nothing was placed.*restart Dungeondraft"):
+        server.place_objects([{"asset": "res://a.png"}], dry_run=True)
