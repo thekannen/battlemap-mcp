@@ -24,4 +24,8 @@ jobs:
         # on what the project actually installs.
         run: python -m pip install --upgrade -e ./server pip-audit "setuptools>=83"
       - name: Audit installed dependencies
-        run: python -m pip_audit --local --skip-editable
+        # Temporary: CVE-2026-137940 is a crash in Pillow's ImageMath integer
+        # divide and modulo, which this project does not use. No release up to
+        # 13.0.0 has the fix; 13.1.0 (due 2027-01-02) should. Remove the ignore
+        # when moving to it.
+        run: python -m pip_audit --local --skip-editable --ignore-vuln CVE-2026-137940
