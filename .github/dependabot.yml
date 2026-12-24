@@ -4,6 +4,13 @@ updates:
     directory: /server
     schedule:
       interval: weekly
+    ignore:
+      # cryptography has no Intel macOS wheel from 49, so server/pyproject.toml
+      # holds that platform below it, and Dependabot keeps offering to lift the
+      # cap. A rule covers the whole package, but the other platforms' line has
+      # no upper limit, so it already accepts new releases.
+      - dependency-name: cryptography
+        versions: [">=49"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
